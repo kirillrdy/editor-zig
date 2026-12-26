@@ -1,0 +1,1101 @@
+//! The editor state: text, cursor, modes, undo history and key handling.
+//! Knows nothing about the terminal, so it can be tested by feeding it keys.
+const Editor = @This();
+
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const display = @import("display.zig");
+const input = @import("input.zig");
+const Key = input.Key;
+const ctrl = input.ctrl;
+
+const max_count = 99_999;
+
+gpa: Allocator,
+io: Io,
+
+/// The whole file, with '\n' between lines and no newline after the last one.
+text: std.ArrayList(u8) = .empty,
+/// Byte offset into `text`, always at the start of a character.
+cursor: usize = 0,
+/// Column that j and k try to stay in.
+goal_col: usize = 0,
+keep_goal: bool = false,
+
+path: ?[]u8 = null,
+/// Whether to write a newline after the last line.
+final_newline: bool = true,
+/// The file was loaded with no bytes at all, as opposed to one empty line.
+loaded_empty: bool = true,
+
+mode: Mode = .normal,
+message: std.ArrayList(u8) = .empty,
+quit: bool = false,
+
+/// Scroll position (line and column), and text height; managed by display.zig.
+top: usize = 0,
+left: usize = 0,
+height: usize = 22,
+
+/// Command line: `prompt` is ':' or '/'.
+prompt: u8 = ':',
+cmd: std.ArrayList(u8) = .empty,
+search: std.ArrayList(u8) = .empty,
+
+/// Partially typed normal mode command: [op_count] op [count] prefix.
+op: Key = 0,
+op_count: usize = 0,
+count: usize = 0,
+prefix: Key = 0,
+
+register: std.ArrayList(u8) = .empty,
+register_linewise: bool = false,
+
+undo_stack: std.ArrayList(Group) = .empty,
+redo_stack: std.ArrayList(Group) = .empty,
+/// Whether new edits join the last undo group.
+group_open: bool = false,
+next_id: usize = 1,
+saved_id: usize = 0,
+
+/// Keys of the current command, and of the last one that changed the text.
+recording: std.ArrayList(Key) = .empty,
+last_change: std.ArrayList(Key) = .empty,
+recording_id: usize = 0,
+repeatable: bool = true,
+replaying: bool = false,
+
+pub const Mode = enum { normal, insert, command };
+
+const Edit = struct {
+    pos: usize,
+    removed: []u8,
+    inserted: std.ArrayList(u8),
+};
+
+/// Edits that are undone together.
+const Group = struct {
+    id: usize,
+    cursor: usize,
+    edits: std.ArrayList(Edit) = .empty,
+
+    fn deinit(group: *Group, gpa: Allocator) void {
+        for (group.edits.items) |*e| {
+            gpa.free(e.removed);
+            e.inserted.deinit(gpa);
+        }
+        group.edits.deinit(gpa);
+    }
+};
+
+pub fn init(gpa: Allocator, io: Io) Editor {
+    return .{ .gpa = gpa, .io = io };
+}
+
+pub fn deinit(ed: *Editor) void {
+    const gpa = ed.gpa;
+    clearGroups(&ed.undo_stack, gpa);
+    clearGroups(&ed.redo_stack, gpa);
+    ed.undo_stack.deinit(gpa);
+    ed.redo_stack.deinit(gpa);
+    ed.text.deinit(gpa);
+    ed.message.deinit(gpa);
+    ed.cmd.deinit(gpa);
+    ed.search.deinit(gpa);
+    ed.register.deinit(gpa);
+    ed.recording.deinit(gpa);
+    ed.last_change.deinit(gpa);
+    if (ed.path) |p| gpa.free(p);
+}
+
+fn clearGroups(stack: *std.ArrayList(Group), gpa: Allocator) void {
+    for (stack.items) |*g| g.deinit(gpa);
+    stack.clearRetainingCapacity();
+}
+
+fn say(ed: *Editor, comptime fmt: []const u8, args: anytype) !void {
+    ed.message.clearRetainingCapacity();
+    try ed.message.print(ed.gpa, fmt, args);
+}
+
+// ---------------------------------------------------------------- files
+
+/// Load `path` into a freshly initialised editor. A missing file is fine.
+pub fn open(ed: *Editor, path: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    ed.path = try ed.gpa.dupe(u8, path);
+    const stat = cwd.statFile(ed.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return ed.say("\"{s}\" [New]", .{path}),
+        else => return err,
+    };
+    if (stat.kind != .file) return error.NotARegularFile;
+
+    const bytes = try cwd.readFileAlloc(ed.io, path, ed.gpa, .unlimited);
+    ed.text = .fromOwnedSlice(bytes);
+    ed.loaded_empty = bytes.len == 0;
+    ed.final_newline = ed.loaded_empty or mem.endsWith(u8, bytes, "\n");
+    if (!ed.loaded_empty and ed.final_newline) ed.text.shrinkRetainingCapacity(bytes.len - 1);
+    try ed.say("\"{s}\" {d} lines", .{ path, ed.lineCount() });
+}
+
+fn lineCount(ed: *Editor) usize {
+    if (ed.text.items.len == 0 and ed.loaded_empty) return 0;
+    return mem.countScalar(u8, ed.text.items, '\n') + 1;
+}
+
+/// Write to a temporary file and rename it into place, so a crash or a full
+/// disk never leaves a half-written file behind.
+fn writeTo(ed: *Editor, path: []const u8, force: bool) !void {
+    const cwd = Io.Dir.cwd();
+    const io = ed.io;
+
+    // Follow symlinks, so that the link's target is replaced and not the link.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_path = if (cwd.realPathFile(io, path, &buf)) |n| buf[0..n] else |err| switch (err) {
+        error.FileNotFound => path,
+        else => return err,
+    };
+    const old: ?Io.File.Stat = cwd.statFile(io, real_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (old) |stat| {
+        if (stat.kind != .file) return error.NotARegularFile;
+        // Renaming would happily replace a read-only file.
+        if (!force) try cwd.access(io, real_path, .{ .write = true });
+    }
+
+    var atomic = try cwd.createFileAtomic(io, real_path, .{ .replace = true });
+    defer atomic.deinit(io);
+    if (old) |stat| try atomic.file.setPermissions(io, stat.permissions);
+    try atomic.file.writeStreamingAll(io, ed.text.items);
+    if (ed.final_newline and !(ed.text.items.len == 0 and ed.loaded_empty))
+        try atomic.file.writeStreamingAll(io, "\n");
+    try atomic.file.sync(io);
+    try atomic.replace(io);
+}
+
+/// The :w command. Returns whether the file was written.
+fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
+    const is_current = arg.len == 0 or (ed.path != null and mem.eql(u8, arg, ed.path.?));
+    const path = if (is_current) ed.path orelse {
+        try ed.say("No file name", .{});
+        return false;
+    } else arg;
+
+    if (!is_current and !force) {
+        if (Io.Dir.cwd().access(ed.io, path, .{})) {
+            try ed.say("\"{s}\" exists (add ! to overwrite)", .{path});
+            return false;
+        } else |err| if (err != error.FileNotFound) {
+            try ed.say("Cannot write \"{s}\": {t}", .{ path, err });
+            return false;
+        }
+    }
+    ed.writeTo(path, force) catch |err| {
+        try ed.say("Cannot write \"{s}\": {t}", .{ path, err });
+        return false;
+    };
+    try ed.say("\"{s}\" {d} lines written", .{ path, ed.lineCount() });
+
+    if (ed.path == null) ed.path = try ed.gpa.dupe(u8, path);
+    if (mem.eql(u8, path, ed.path.?)) ed.saved_id = ed.stateId();
+    return true;
+}
+
+// ---------------------------------------------------------------- edits and undo
+
+/// Identifies the current text: equal ids mean equal text.
+fn stateId(ed: *const Editor) usize {
+    const last = ed.undo_stack.last() orelse return 0;
+    return last.id;
+}
+
+pub fn modified(ed: *const Editor) bool {
+    return ed.stateId() != ed.saved_id;
+}
+
+/// Every change to the text goes through here. `bytes` must not point into
+/// `text`.
+fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
+    if (len == 0 and bytes.len == 0) return;
+    const gpa = ed.gpa;
+    clearGroups(&ed.redo_stack, gpa);
+    if (!ed.group_open) {
+        try ed.undo_stack.append(gpa, .{ .id = ed.next_id, .cursor = ed.cursor });
+        ed.next_id += 1;
+        ed.group_open = true;
+    }
+    const edits = &ed.undo_stack.items[ed.undo_stack.items.len - 1].edits;
+
+    // Typing extends the previous edit instead of adding one per character.
+    const last: ?*Edit = edits.lastPtr();
+    if (len == 0 and last != null and last.?.pos + last.?.inserted.items.len == pos) {
+        try last.?.inserted.appendSlice(gpa, bytes);
+    } else {
+        const removed = try gpa.dupe(u8, ed.text.items[pos..][0..len]);
+        errdefer gpa.free(removed);
+        var inserted: std.ArrayList(u8) = .empty;
+        errdefer inserted.deinit(gpa);
+        try inserted.appendSlice(gpa, bytes);
+        try edits.append(gpa, .{ .pos = pos, .removed = removed, .inserted = inserted });
+    }
+    try ed.text.replaceRange(gpa, pos, len, bytes);
+}
+
+fn undo(ed: *Editor) !void {
+    try ed.redo_stack.ensureUnusedCapacity(ed.gpa, 1);
+    const group = ed.undo_stack.pop() orelse return ed.say("Already at oldest change", .{});
+    var i = group.edits.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = group.edits.items[i];
+        try ed.text.replaceRange(ed.gpa, e.pos, e.inserted.items.len, e.removed);
+    }
+    ed.cursor = group.cursor;
+    ed.redo_stack.appendAssumeCapacity(group);
+}
+
+fn redo(ed: *Editor) !void {
+    try ed.undo_stack.ensureUnusedCapacity(ed.gpa, 1);
+    const group = ed.redo_stack.pop() orelse return ed.say("Already at newest change", .{});
+    for (group.edits.items) |e|
+        try ed.text.replaceRange(ed.gpa, e.pos, e.removed.len, e.inserted.items);
+    ed.cursor = @min(group.edits.items[0].pos, ed.text.items.len);
+    ed.undo_stack.appendAssumeCapacity(group);
+}
+
+// ---------------------------------------------------------------- text positions
+
+pub fn lineStart(ed: *const Editor, pos: usize) usize {
+    const newline = mem.findScalarLast(u8, ed.text.items[0..pos], '\n') orelse return 0;
+    return newline + 1;
+}
+
+/// Offset of the newline that ends the line, or the end of the text.
+pub fn lineEnd(ed: *const Editor, pos: usize) usize {
+    return mem.findScalarPos(u8, ed.text.items, pos, '\n') orelse ed.text.items.len;
+}
+
+fn firstNonBlank(ed: *const Editor, pos: usize) usize {
+    const end = ed.lineEnd(pos);
+    var i = ed.lineStart(pos);
+    while (i < end and (ed.text.items[i] == ' ' or ed.text.items[i] == '\t')) i += 1;
+    return i;
+}
+
+/// Start of the character after the one at `pos`.
+fn next(ed: *const Editor, pos: usize) usize {
+    if (pos >= ed.text.items.len) return ed.text.items.len;
+    return pos + display.charAt(ed.text.items[pos..], 0).len;
+}
+
+/// Start of the character that ends just before `pos`.
+fn prev(ed: *const Editor, pos: usize) usize {
+    var i = pos -| 1;
+    while (i > 0 and pos - i < 4 and ed.text.items[i] & 0xc0 == 0x80) i -= 1;
+    return if (ed.next(i) == pos) i else pos -| 1;
+}
+
+/// Screen column of `pos` within its line.
+pub fn column(ed: *const Editor, pos: usize) usize {
+    return display.textWidth(ed.text.items[ed.lineStart(pos)..pos]);
+}
+
+/// The character in the line starting at `start` that covers column `goal`.
+fn atColumn(ed: *const Editor, start: usize, goal: usize) usize {
+    const end = ed.lineEnd(start);
+    var i = start;
+    var col: usize = 0;
+    while (i < end) {
+        const c = display.charAt(ed.text.items[i..end], col);
+        if (col + c.width > goal) break;
+        i += c.len;
+        col += c.width;
+    }
+    return i;
+}
+
+/// Start of the line `n` lines below (or above) `pos`, stopping at the ends
+/// of the text. Null if there is no line in that direction.
+fn linesAway(ed: *const Editor, pos: usize, n: usize, dir: enum { up, down }) ?usize {
+    const from = ed.lineStart(pos);
+    var start = from;
+    for (0..n) |_| switch (dir) {
+        .up => start = if (start == 0) break else ed.lineStart(start - 1),
+        .down => {
+            const end = ed.lineEnd(start);
+            if (end == ed.text.items.len) break;
+            start = end + 1;
+        },
+    };
+    return if (start == from) null else start;
+}
+
+/// In normal mode the cursor sits on a character, not after the last one.
+fn clampCursor(ed: *Editor) void {
+    ed.cursor = @min(ed.cursor, ed.text.items.len);
+    const start = ed.lineStart(ed.cursor);
+    if (ed.cursor > start and ed.cursor == ed.lineEnd(ed.cursor)) ed.cursor = ed.prev(ed.cursor);
+}
+
+// ---------------------------------------------------------------- words
+
+const Class = enum { blank, word, punct };
+
+/// `big` selects the W/B/E notion of a word: anything between blanks.
+fn class(ed: *const Editor, i: usize, big: bool) Class {
+    return switch (ed.text.items[i]) {
+        ' ', '\t', '\n', '\r' => .blank,
+        'a'...'z', 'A'...'Z', '0'...'9', '_', 0x80...0xff => .word,
+        else => if (big) .word else .punct,
+    };
+}
+
+fn wordForward(ed: *const Editor, pos: usize, big: bool) usize {
+    const text = ed.text.items;
+    var i = pos;
+    if (i < text.len) {
+        const c = ed.class(i, big);
+        if (c != .blank) while (i < text.len and ed.class(i, big) == c) : (i += 1) {};
+    }
+    while (i < text.len and ed.class(i, big) == .blank) : (i += 1) {
+        // An empty line counts as a word.
+        if (text[i] == '\n' and (i + 1 == text.len or text[i + 1] == '\n')) return i + 1;
+    }
+    return i;
+}
+
+fn wordBackward(ed: *const Editor, pos: usize, big: bool) usize {
+    const text = ed.text.items;
+    var i = pos;
+    if (i == 0) return 0;
+    i -= 1;
+    while (i > 0 and ed.class(i, big) == .blank) : (i -= 1) {
+        if (text[i] == '\n' and text[i - 1] == '\n') return i;
+    }
+    const c = ed.class(i, big);
+    while (i > 0 and ed.class(i - 1, big) == c) i -= 1;
+    return i;
+}
+
+/// Last character of the word at `i`.
+fn wordEndAt(ed: *const Editor, pos: usize, big: bool) usize {
+    const text = ed.text.items;
+    var i = pos;
+    const c = ed.class(i, big);
+    while (i < text.len and ed.class(i, big) == c) i += 1;
+    return ed.prev(i);
+}
+
+fn wordEnd(ed: *const Editor, pos: usize, big: bool) usize {
+    const text = ed.text.items;
+    var i = ed.next(pos);
+    while (i < text.len and ed.class(i, big) == .blank) i += 1;
+    if (i >= text.len) {
+        // No more words: go to the last character, or the empty last line.
+        const last = if (mem.endsWith(u8, text, "\n")) text.len else ed.prev(text.len);
+        return @max(pos, last);
+    }
+    return ed.wordEndAt(i, big);
+}
+
+// ---------------------------------------------------------------- motions
+
+const Motion = struct {
+    /// Null if the motion failed, which cancels the command.
+    pos: ?usize,
+    kind: enum { exclusive, inclusive, linewise } = .exclusive,
+};
+
+/// Returns null if `k` is not a motion. `n` is the count, 1 if not `given`.
+fn motion(ed: *Editor, k: Key, n: usize, given: bool) !?Motion {
+    const text = ed.text.items;
+    var pos = ed.cursor;
+    switch (k) {
+        'h', input.left, input.backspace => {
+            const start = ed.lineStart(pos);
+            for (0..n) |_| pos = if (pos > start) ed.prev(pos) else break;
+            return .{ .pos = pos };
+        },
+        'l', ' ', input.right => {
+            const end = ed.lineEnd(pos);
+            for (0..n) |_| pos = if (pos < end) ed.next(pos) else break;
+            return .{ .pos = pos };
+        },
+        'j', 'k', input.down, input.up => {
+            ed.keep_goal = true;
+            const down = k == 'j' or k == input.down;
+            const start = ed.linesAway(pos, n, if (down) .down else .up) orelse
+                return .{ .pos = null };
+            return .{ .pos = ed.atColumn(start, ed.goal_col), .kind = .linewise };
+        },
+        '0', input.home => return .{ .pos = ed.lineStart(pos) },
+        '^' => return .{ .pos = ed.firstNonBlank(pos) },
+        '$', input.end => {
+            ed.keep_goal = true;
+            ed.goal_col = std.math.maxInt(usize);
+            if (n > 1) pos = ed.linesAway(pos, n - 1, .down) orelse pos;
+            return .{ .pos = ed.lineEnd(pos) };
+        },
+        'w', 'W' => {
+            const big = k == 'W';
+            if (ed.op == 'c' and pos < text.len and ed.class(pos, big) != .blank) {
+                // cw leaves the space after the word alone.
+                pos = ed.wordEndAt(pos, big);
+                for (1..n) |_| pos = ed.wordEnd(pos, big);
+                return .{ .pos = pos, .kind = .inclusive };
+            }
+            for (0..n) |_| pos = ed.wordForward(pos, big);
+            if (ed.op != 0) {
+                // dw on the last word of a line does not join the next line.
+                const start = ed.lineStart(pos);
+                if (start > ed.cursor and pos <= ed.firstNonBlank(pos)) pos = start - 1;
+            }
+            return .{ .pos = pos };
+        },
+        'b', 'B' => {
+            for (0..n) |_| pos = ed.wordBackward(pos, k == 'B');
+            return .{ .pos = pos };
+        },
+        'e', 'E' => {
+            if (text.len == 0) return .{ .pos = null };
+            for (0..n) |_| pos = ed.wordEnd(pos, k == 'E');
+            return .{ .pos = pos, .kind = if (pos < text.len) .inclusive else .exclusive };
+        },
+        'G' => {
+            const line = if (given)
+                ed.linesAway(0, n - 1, .down) orelse 0
+            else
+                ed.lineStart(text.len);
+            return .{ .pos = ed.firstNonBlank(line), .kind = .linewise };
+        },
+        'n', 'N' => {
+            for (0..n) |_| pos = try ed.find(pos, k == 'n') orelse return .{ .pos = null };
+            return .{ .pos = pos };
+        },
+        else => return null,
+    }
+}
+
+/// f, F, t and T.
+fn findChar(ed: *const Editor, how: Key, target: Key, n: usize) Motion {
+    var buf: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(target, &buf) catch return .{ .pos = null };
+    const needle = buf[0..len];
+    const text = ed.text.items;
+    var pos = ed.cursor;
+    if (how == 'f' or how == 't') {
+        const end = ed.lineEnd(pos);
+        for (0..n) |_| {
+            const from = ed.next(pos);
+            if (from >= end) return .{ .pos = null };
+            pos = mem.findPos(u8, text[0..end], from, needle) orelse return .{ .pos = null };
+        }
+        return .{ .pos = if (how == 't') ed.prev(pos) else pos, .kind = .inclusive };
+    }
+    const start = ed.lineStart(pos);
+    for (0..n) |_| {
+        const found = mem.findLast(u8, text[start..pos], needle) orelse return .{ .pos = null };
+        pos = start + found;
+    }
+    return .{ .pos = if (how == 'T') ed.next(pos) else pos };
+}
+
+/// Next match of the last search from `pos`, wrapping around the text.
+fn find(ed: *Editor, pos: usize, forward: bool) !?usize {
+    const text = ed.text.items;
+    const pattern = ed.search.items;
+    if (pattern.len == 0) {
+        try ed.say("No previous search", .{});
+        return null;
+    }
+    const found = if (forward)
+        mem.findPos(u8, text, @min(pos + 1, text.len), pattern) orelse mem.find(u8, text, pattern)
+    else
+        mem.findLast(u8, text[0..@min(text.len, pos + pattern.len - 1)], pattern) orelse
+            mem.findLast(u8, text, pattern);
+    if (found == null) try ed.say("Not found: {s}", .{pattern});
+    return found;
+}
+
+// ---------------------------------------------------------------- operators
+
+/// Move to the motion's target, or apply the pending operator up to it.
+fn applyMotion(ed: *Editor, m: Motion) !void {
+    const op = ed.op;
+    ed.clearPending();
+    const target = m.pos orelse return;
+    if (op == 0) {
+        ed.cursor = target;
+        return ed.clampCursor();
+    }
+    ed.keep_goal = false;
+    const a = @min(ed.cursor, target);
+    const b = @max(ed.cursor, target);
+    switch (m.kind) {
+        .linewise => try ed.operateLines(op, a, b),
+        .exclusive => try ed.operateChars(op, a, b),
+        .inclusive => try ed.operateChars(op, a, ed.next(b)),
+    }
+}
+
+fn operateChars(ed: *Editor, op: Key, a: usize, b: usize) !void {
+    if (a < b) {
+        try ed.yank(a, b, false);
+        if (op != 'y') try ed.replace(a, b - a, "");
+        ed.cursor = a;
+    }
+    if (op == 'c') ed.mode = .insert else ed.clampCursor();
+}
+
+/// Operate on all lines from the one containing `a` to the one containing `b`.
+fn operateLines(ed: *Editor, op: Key, a: usize, b: usize) !void {
+    const start = ed.lineStart(a);
+    const end = ed.lineEnd(b);
+    try ed.yank(start, end, true);
+    switch (op) {
+        'y' => ed.cursor = a,
+        'c' => {
+            try ed.replace(start, end - start, "");
+            ed.cursor = start;
+            ed.mode = .insert;
+        },
+        else => {
+            // Remove one newline too: the one after, or before the last line.
+            const from = if (end == ed.text.items.len) start -| 1 else start;
+            const to = if (end == ed.text.items.len) end else end + 1;
+            try ed.replace(from, to - from, "");
+            ed.cursor = ed.firstNonBlank(@min(start, ed.text.items.len));
+        },
+    }
+    if (op != 'c') ed.clampCursor();
+}
+
+fn yank(ed: *Editor, a: usize, b: usize, linewise: bool) !void {
+    ed.register.clearRetainingCapacity();
+    try ed.register.appendSlice(ed.gpa, ed.text.items[a..b]);
+    ed.register_linewise = linewise;
+}
+
+fn put(ed: *Editor, after: bool, n: usize) !void {
+    const reg = ed.register.items;
+    if (reg.len == 0 and !ed.register_linewise) return;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(ed.gpa);
+
+    if (ed.register_linewise) {
+        const pos = if (after) ed.lineEnd(ed.cursor) else ed.lineStart(ed.cursor);
+        for (0..n) |_| {
+            if (after) try bytes.append(ed.gpa, '\n');
+            try bytes.appendSlice(ed.gpa, reg);
+            if (!after) try bytes.append(ed.gpa, '\n');
+        }
+        try ed.replace(pos, 0, bytes.items);
+        ed.cursor = ed.firstNonBlank(if (after) pos + 1 else pos);
+    } else {
+        const pos = if (after and ed.cursor < ed.lineEnd(ed.cursor)) ed.next(ed.cursor) else ed.cursor;
+        for (0..n) |_| try bytes.appendSlice(ed.gpa, reg);
+        try ed.replace(pos, 0, bytes.items);
+        const multiline = mem.findScalar(u8, reg, '\n') != null;
+        ed.cursor = if (multiline) pos else ed.prev(pos + bytes.items.len);
+    }
+    ed.clampCursor();
+}
+
+fn replaceChars(ed: *Editor, k: Key, n: usize) !void {
+    if (k == input.esc or k > 0x10ffff) return;
+    var buf: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(if (k == input.enter) '\n' else k, &buf) catch return;
+    const line_end = ed.lineEnd(ed.cursor);
+    var end = ed.cursor;
+    for (0..n) |_| {
+        if (end >= line_end) return;
+        end = ed.next(end);
+    }
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(ed.gpa);
+    // Like vim, r<Enter> inserts a single newline whatever the count.
+    for (0..if (k == input.enter) 1 else n) |_| try bytes.appendSlice(ed.gpa, buf[0..len]);
+    const start = ed.cursor;
+    try ed.replace(start, end - start, bytes.items);
+    ed.cursor = start + bytes.items.len - if (k == input.enter) 0 else len;
+    ed.clampCursor();
+}
+
+fn joinLines(ed: *Editor, n: usize) !void {
+    for (0..@max(n, 2) - 1) |_| {
+        const end = ed.lineEnd(ed.cursor);
+        if (end == ed.text.items.len) break;
+        const after = ed.firstNonBlank(end + 1);
+        const text = ed.text.items;
+        const no_space = after == ed.lineEnd(after) or text[after] == ')' or
+            end == ed.lineStart(end) or text[end - 1] == ' ' or text[end - 1] == '\t';
+        try ed.replace(end, after - end, if (no_space) "" else " ");
+        ed.cursor = end;
+    }
+    ed.clampCursor();
+}
+
+// ---------------------------------------------------------------- keys
+
+fn clearPending(ed: *Editor) void {
+    ed.op = 0;
+    ed.op_count = 0;
+    ed.count = 0;
+    ed.prefix = 0;
+}
+
+/// Whether the next key starts a new command.
+fn idle(ed: *const Editor) bool {
+    return ed.mode == .normal and ed.op == 0 and ed.count == 0 and ed.prefix == 0;
+}
+
+/// Handle one key press.
+pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
+    if (!ed.replaying) {
+        if (ed.idle()) {
+            ed.recording.clearRetainingCapacity();
+            ed.recording_id = ed.stateId();
+            ed.repeatable = true;
+        }
+        try ed.recording.append(ed.gpa, k);
+        ed.message.clearRetainingCapacity();
+    }
+    ed.keep_goal = false;
+
+    switch (ed.mode) {
+        .normal => try ed.normalKey(k),
+        .insert => try ed.insertKey(k),
+        .command => try ed.commandKey(k),
+    }
+
+    if (!ed.keep_goal) ed.goal_col = ed.column(ed.cursor);
+    if (ed.idle()) {
+        ed.group_open = false;
+        if (!ed.replaying and ed.repeatable and ed.stateId() != ed.recording_id)
+            mem.swap(std.ArrayList(Key), &ed.recording, &ed.last_change);
+    }
+}
+
+fn normalKey(ed: *Editor, k: Key) !void {
+    if (ed.prefix == 0 and ((k >= '1' and k <= '9') or (k == '0' and ed.count > 0))) {
+        ed.count = @min(ed.count * 10 + (k - '0'), max_count);
+        return;
+    }
+    const given = ed.count > 0 or ed.op_count > 0;
+    const n = @min(@max(ed.count, 1) * @max(ed.op_count, 1), max_count);
+
+    switch (ed.prefix) {
+        0 => {},
+        'r' => {
+            ed.clearPending();
+            return ed.replaceChars(k, n);
+        },
+        'g' => return ed.applyMotion(if (k == 'g')
+            (try ed.motion('G', n, true)).?
+        else
+            .{ .pos = null }),
+        else => |how| return ed.applyMotion(ed.findChar(how, k, n)),
+    }
+
+    switch (k) {
+        'g', 'f', 'F', 't', 'T' => {
+            ed.prefix = k;
+            return;
+        },
+        else => {},
+    }
+    if (try ed.motion(k, n, given)) |m| return ed.applyMotion(m);
+
+    if (ed.op != 0) {
+        const op = ed.op;
+        ed.clearPending();
+        if (k == op) try ed.operateLines(op, ed.cursor, ed.lastOfLines(n));
+        return;
+    }
+    switch (k) {
+        'd', 'c', 'y' => {
+            ed.op = k;
+            ed.op_count = ed.count;
+            ed.count = 0;
+            return;
+        },
+        'r' => {
+            ed.prefix = k;
+            return;
+        },
+        else => {},
+    }
+
+    // Everything below is a complete command.
+    ed.clearPending();
+    switch (k) {
+        'x', input.delete => try ed.shorthand('d', 'l', n),
+        'X' => try ed.shorthand('d', 'h', n),
+        's' => try ed.shorthand('c', 'l', n),
+        'D' => try ed.shorthand('d', '$', n),
+        'C' => try ed.shorthand('c', '$', n),
+        'S' => try ed.operateLines('c', ed.cursor, ed.lastOfLines(n)),
+        'Y' => try ed.operateLines('y', ed.cursor, ed.lastOfLines(n)),
+        'p' => try ed.put(true, n),
+        'P' => try ed.put(false, n),
+        'J' => try ed.joinLines(n),
+
+        'i' => ed.mode = .insert,
+        'I' => {
+            ed.cursor = ed.firstNonBlank(ed.cursor);
+            ed.mode = .insert;
+        },
+        'a' => {
+            if (ed.cursor < ed.lineEnd(ed.cursor)) ed.cursor = ed.next(ed.cursor);
+            ed.mode = .insert;
+        },
+        'A' => {
+            ed.cursor = ed.lineEnd(ed.cursor);
+            ed.mode = .insert;
+        },
+        'o' => {
+            const end = ed.lineEnd(ed.cursor);
+            try ed.replace(end, 0, "\n");
+            ed.cursor = end + 1;
+            ed.mode = .insert;
+        },
+        'O' => {
+            const start = ed.lineStart(ed.cursor);
+            try ed.replace(start, 0, "\n");
+            ed.cursor = start;
+            ed.mode = .insert;
+        },
+
+        'u' => {
+            ed.repeatable = false;
+            for (0..n) |_| {
+                if (ed.undo_stack.items.len == 0 and n > 1) break;
+                try ed.undo();
+            }
+            ed.clampCursor();
+        },
+        ctrl('r') => {
+            ed.repeatable = false;
+            for (0..n) |_| {
+                if (ed.redo_stack.items.len == 0 and n > 1) break;
+                try ed.redo();
+            }
+            ed.clampCursor();
+        },
+        '.' => {
+            ed.repeatable = false;
+            ed.replaying = true;
+            defer ed.replaying = false;
+            for (0..n) |_| for (ed.last_change.items) |key| try ed.feed(key);
+        },
+
+        ctrl('d') => ed.scroll(@max(ed.height / 2, 1), true),
+        ctrl('u') => ed.scroll(@max(ed.height / 2, 1), false),
+        ctrl('f'), input.page_down => ed.scroll(ed.height, true),
+        ctrl('b'), input.page_up => ed.scroll(ed.height, false),
+
+        ':', '/' => {
+            ed.prompt = @intCast(k);
+            ed.cmd.clearRetainingCapacity();
+            ed.mode = .command;
+        },
+        else => {},
+    }
+}
+
+fn shorthand(ed: *Editor, op: Key, k: Key, n: usize) !void {
+    ed.op = op;
+    try ed.applyMotion((try ed.motion(k, n, true)).?);
+}
+
+/// A position in the last of `n` lines, counting from the cursor's line.
+fn lastOfLines(ed: *const Editor, n: usize) usize {
+    return ed.linesAway(ed.cursor, n - 1, .down) orelse ed.cursor;
+}
+
+fn scroll(ed: *Editor, lines: usize, down: bool) void {
+    ed.keep_goal = true;
+    const start = ed.linesAway(ed.cursor, lines, if (down) .down else .up) orelse return;
+    // Move the window along with the cursor; render() fixes any overshoot.
+    ed.top = if (down) ed.top + lines else ed.top -| lines;
+    ed.top = @min(ed.top, mem.countScalar(u8, ed.text.items[0..start], '\n'));
+    ed.cursor = ed.atColumn(start, ed.goal_col);
+    ed.clampCursor();
+}
+
+fn insertKey(ed: *Editor, k: Key) !void {
+    switch (k) {
+        input.esc, ctrl('c') => {
+            if (ed.cursor > ed.lineStart(ed.cursor)) ed.cursor = ed.prev(ed.cursor);
+            ed.mode = .normal;
+        },
+        input.backspace => if (ed.cursor > 0) {
+            const start = ed.prev(ed.cursor);
+            try ed.replace(start, ed.cursor - start, "");
+            ed.cursor = start;
+        },
+        input.delete => try ed.replace(ed.cursor, ed.next(ed.cursor) - ed.cursor, ""),
+        input.left, input.right, input.up, input.down, input.home, input.end => {
+            ed.group_open = false;
+            if ((try ed.motion(k, 1, false)).?.pos) |pos| ed.cursor = pos;
+        },
+        input.enter, '\n' => try ed.insertBytes("\n"),
+        '\t' => try ed.insertBytes("\t"),
+        else => {
+            if (k < 0x20 or k > 0x10ffff) return;
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(k, &buf) catch return;
+            try ed.insertBytes(buf[0..len]);
+        },
+    }
+}
+
+fn insertBytes(ed: *Editor, bytes: []const u8) !void {
+    try ed.replace(ed.cursor, 0, bytes);
+    ed.cursor += bytes.len;
+}
+
+fn commandKey(ed: *Editor, k: Key) !void {
+    switch (k) {
+        input.esc, ctrl('c') => ed.mode = .normal,
+        input.backspace => {
+            if (ed.cmd.items.len == 0) {
+                ed.mode = .normal;
+                return;
+            }
+            var i = ed.cmd.items.len - 1;
+            while (i > 0 and ed.cmd.items[i] & 0xc0 == 0x80) i -= 1;
+            ed.cmd.shrinkRetainingCapacity(i);
+        },
+        input.enter, '\n' => {
+            ed.mode = .normal;
+            if (ed.prompt == ':') return ed.execute(mem.trim(u8, ed.cmd.items, " "));
+            if (ed.cmd.items.len > 0) mem.swap(std.ArrayList(u8), &ed.cmd, &ed.search);
+            if (try ed.find(ed.cursor, true)) |pos| ed.cursor = pos;
+            ed.clampCursor();
+        },
+        else => {
+            if ((k < 0x20 and k != '\t') or k > 0x10ffff) return;
+            var buf: [4]u8 = undefined;
+            const len = std.unicode.utf8Encode(k, &buf) catch return;
+            try ed.cmd.appendSlice(ed.gpa, buf[0..len]);
+        },
+    }
+}
+
+/// Run a ':' command.
+fn execute(ed: *Editor, line: []const u8) !void {
+    if (line.len == 0) return;
+    if (std.fmt.parseInt(usize, line, 10)) |number| {
+        ed.cursor = (try ed.motion('G', @max(number, 1), true)).?.pos.?;
+        return ed.clampCursor();
+    } else |_| {}
+    if (mem.eql(u8, line, "$")) {
+        ed.cursor = (try ed.motion('G', 1, false)).?.pos.?;
+        return ed.clampCursor();
+    }
+
+    const word_end = mem.findScalar(u8, line, ' ') orelse line.len;
+    const arg = mem.trim(u8, line[word_end..], " ");
+    var name = line[0..word_end];
+    const force = mem.endsWith(u8, name, "!");
+    if (force) name = name[0 .. name.len - 1];
+
+    const Command = enum { w, write, q, quit, wq, x };
+    switch (std.meta.stringToEnum(Command, name) orelse
+        return ed.say("Not a command: {s}", .{line})) {
+        .w, .write => _ = try ed.save(arg, force),
+        .q, .quit => if (ed.modified() and !force)
+            try ed.say("Unsaved changes (add ! to discard them)", .{})
+        else {
+            ed.quit = true;
+        },
+        .wq => ed.quit = try ed.save(arg, force),
+        .x => ed.quit = (arg.len == 0 and !ed.modified()) or try ed.save(arg, force),
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+/// Type `keys` into `text`, then compare. '|' marks the cursor in `expected`.
+/// In `keys`, "\x1b" is escape and "\r" is enter.
+fn expectKeys(text: []const u8, keys: []const u8, expected: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(gpa, text);
+    var it = (try std.unicode.Utf8View.init(keys)).iterator();
+    while (it.nextCodepoint()) |cp| try ed.feed(cp);
+
+    var actual: std.ArrayList(u8) = .empty;
+    defer actual.deinit(gpa);
+    try actual.appendSlice(gpa, ed.text.items);
+    try actual.insert(gpa, ed.cursor, '|');
+    std.testing.expectEqualStrings(expected, actual.items) catch |err| {
+        std.debug.print("text: {s}\nkeys: {s}\n", .{ text, keys });
+        return err;
+    };
+}
+
+test "motions" {
+    try expectKeys("abc", "lllll", "ab|c");
+    try expectKeys("abc\nd\nefg", "$jj", "abc\nd\nef|g");
+    try expectKeys("abc\nd\nefg", "ljj", "abc\nd\ne|fg");
+    try expectKeys("foo bar.baz", "www", "foo bar.|baz");
+    try expectKeys("foo bar.baz qux", "WW", "foo bar.baz |qux");
+    try expectKeys("a\n\nb", "w", "a\n|\nb");
+    try expectKeys("a\n\nb", "ww", "a\n\n|b");
+    try expectKeys("a\n\nb", "Gb", "a\n|\nb");
+    try expectKeys("foo bar", "ee", "foo ba|r");
+    try expectKeys("foo bar", "$bb", "|foo bar");
+    try expectKeys("a\nb\n  c", "G", "a\nb\n  |c");
+    try expectKeys("a\nb\nc", "2G", "a\n|b\nc");
+    try expectKeys("a\nb\nc", "Ggg", "|a\nb\nc");
+    try expectKeys("a,b,c", "2f,", "a,b|,c");
+    try expectKeys("a,b,c", "$F,", "a,b|,c");
+    try expectKeys("né日x", "lll", "né日|x");
+    try expectKeys("né日x", "$hh", "n|é日x");
+    try expectKeys("", "jkhlwbe$0Gggx", "|");
+    try expectKeys("a\n", "jwwbbeeee", "a\n|");
+}
+
+test "operators" {
+    try expectKeys("foo bar", "dw", "|bar");
+    try expectKeys("foo\n  bar", "dw", "|\n  bar");
+    try expectKeys("a b c d", "d2w", "|c d");
+    try expectKeys("a b c d", "2dw", "|c d");
+    try expectKeys("foo bar", "cwx\x1b", "|x bar");
+    try expectKeys("a bar", "cwx\x1b", "|x bar");
+    try expectKeys("foo bar", "de", "| bar");
+    try expectKeys("foo bar", "$db", "foo |r");
+    try expectKeys("foo bar", "wD", "foo| ");
+    try expectKeys("a\nb\nc", "dd", "|b\nc");
+    try expectKeys("a\nb\nc", "Gdd", "a\n|b");
+    try expectKeys("a\nb\nc", "2dd", "|c");
+    try expectKeys("a\nb\nc", "9dd", "|");
+    try expectKeys("a\nb\nc", "jdk", "|c");
+    try expectKeys("a\nb\nc", "dG", "|");
+    try expectKeys("a\nb\nc", "Gdgg", "|");
+    try expectKeys("a\nb\nc", "jccx\x1b", "a\n|x\nc");
+    try expectKeys("a(b)", "dt)", "|)");
+    try expectKeys("a(b)", "df)", "|");
+    try expectKeys("abc", "dzx", "|bc");
+    try expectKeys("abc", "3rx", "xx|x");
+    try expectKeys("abc", "4rx", "|abc");
+    try expectKeys("abcd", "2x", "|cd");
+    try expectKeys("abcd", "$X", "ab|d");
+    try expectKeys("a\n  b\nc", "J", "a| b\nc");
+    try expectKeys("a\nb\nc", "3J", "a b| c");
+}
+
+test "put" {
+    try expectKeys("a\nb", "yyp", "a\n|a\nb");
+    try expectKeys("a\nb", "ddp", "b\n|a");
+    try expectKeys("a\nb", "jyykP", "|b\na\nb");
+    try expectKeys("ab", "xp", "b|a");
+    try expectKeys("ab", "x3p", "baa|a");
+    try expectKeys("foo ", "yw$p", "foo foo| ");
+}
+
+test "insert" {
+    try expectKeys("b", "ia\x1b", "|ab");
+    try expectKeys("b", "aé\r\tc\x1b", "bé\n\t|c");
+    try expectKeys("a\nb", "ox\x1b", "a\n|x\nb");
+    try expectKeys("a\nb", "jOx\x1b", "a\n|x\nb");
+    try expectKeys("a\nb", "ji\x7f\x1b", "|ab");
+    try expectKeys("  a", "Ab\x1bIc\x1b", "  |cab");
+}
+
+test "undo, redo and repeat" {
+    try expectKeys("abc", "xxu", "|bc");
+    try expectKeys("abc", "xxuu", "|abc");
+    try expectKeys("abc", "xxuu\x12\x12", "|c");
+    try expectKeys("a", "Abcd\x7fe\x1bu", "|a");
+    try expectKeys("a", "Abcd\x7fe\x1bu\x12", "a|bce");
+    try expectKeys("a\nb\nc", "2ddu", "|a\nb\nc");
+    try expectKeys("a b c", "dw.", "|c");
+    try expectKeys("a\nb", "Ax\x1bj.", "ax\nb|x");
+    try expectKeys("abcd", "xu.", "|bcd");
+    try expectKeys("abcde", "x3.", "|e");
+}
+
+test "search" {
+    try expectKeys("a foo b foo", "/foo\r", "a |foo b foo");
+    try expectKeys("a foo b foo", "/foo\rn", "a foo b |foo");
+    try expectKeys("a foo b foo", "/foo\rnn", "a |foo b foo");
+    try expectKeys("a foo b foo", "/foo\rN", "a foo b |foo");
+    try expectKeys("a foo b foo", "/nope\r", "|a foo b foo");
+    try expectKeys("a\nb\nc", ":3\r", "a\nb\n|c");
+}
+
+test "modified tracks undo" {
+    var ed: Editor = .init(std.testing.allocator, std.testing.io);
+    defer ed.deinit();
+    for ("ia\x1b") |k| try ed.feed(k);
+    try std.testing.expect(ed.modified());
+    for (":q\r") |k| try ed.feed(k);
+    try std.testing.expect(!ed.quit);
+    try ed.feed('u');
+    try std.testing.expect(!ed.modified());
+    for (":q\r") |k| try ed.feed(k);
+    try std.testing.expect(ed.quit);
+}
+
+test "random keys keep the cursor valid and undo restores the text" {
+    const gpa = std.testing.allocator;
+    const original = "foo bar.baz\n\n  é日本 x\n\tlast (line)";
+    const keys = "hjklwbeWBE0^$Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(";
+    var prng: std.Random.DefaultPrng = .init(1);
+    const random = prng.random();
+    var codepoints: [keys.len]Key = undefined;
+    var total: usize = 0;
+    var it = (try std.unicode.Utf8View.init(keys)).iterator();
+    while (it.nextCodepoint()) |cp| : (total += 1) codepoints[total] = cp;
+
+    for (0..300) |_| {
+        var ed: Editor = .init(gpa, std.testing.io);
+        defer ed.deinit();
+        try ed.text.appendSlice(gpa, original);
+        for (0..150) |_| {
+            if (ed.text.items.len > 20_000) break; // counted puts grow fast
+            // Numbers under 100 keep repeat counts affordable.
+            if (ed.count > 9) ed.count = 9;
+            try ed.feed(codepoints[random.uintLessThan(usize, total)]);
+            try std.testing.expect(ed.cursor <= ed.text.items.len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(ed.text.items[0..ed.cursor]));
+            if (ed.mode == .normal and ed.cursor == ed.lineEnd(ed.cursor))
+                try std.testing.expectEqual(ed.lineStart(ed.cursor), ed.cursor);
+        }
+        try ed.feed(input.esc);
+        try ed.feed(input.esc);
+        while (ed.undo_stack.items.len > 0) try ed.feed('u');
+        try std.testing.expectEqualStrings(original, ed.text.items);
+    }
+}
+
+test "files round-trip" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fmt.allocPrint(gpa, "{s}/f", .{dir});
+    defer gpa.free(path);
+
+    for ([_][]const u8{ "", "\n", "a", "a\n", "a\r\nb\n\n", "\xff\x00\n" }) |content| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = content });
+        var ed: Editor = .init(gpa, io);
+        defer ed.deinit();
+        try ed.open(path);
+        for ("xu:wq\r") |k| try ed.feed(k);
+        try std.testing.expect(ed.quit);
+        const actual = try tmp.dir.readFileAlloc(io, "f", gpa, .unlimited);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(content, actual);
+    }
+}

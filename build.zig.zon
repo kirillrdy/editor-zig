@@ -1,0 +1,8 @@
+.{
+    .name = .zvi,
+    .version = "0.1.0",
+    .fingerprint = 0xeb2c33180cab3d92,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

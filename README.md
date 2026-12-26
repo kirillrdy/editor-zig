@@ -26,6 +26,7 @@ Line numbers are relative to the cursor; the cursor's own line shows its real nu
 
 - `src/Editor.zig`: text, undo, key handling, files. Independent of the terminal.
 - `src/Picker.zig`, `src/fzy.zig`: the file finder and its ranking.
+- `src/syntax.zig`: Zig syntax highlighting (kanagawa colors, needs a truecolor terminal).
 - `src/display.zig`: character widths and drawing.
 - `src/input.zig`: terminal bytes to keys.
 - `src/main.zig`: raw mode and the main loop.

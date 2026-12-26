@@ -4,6 +4,7 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const Editor = @import("Editor.zig");
 const Picker = @import("Picker.zig");
+const syntax = @import("syntax.zig");
 
 const tab_width = 8;
 
@@ -45,6 +46,19 @@ pub fn textWidth(text: []const u8) usize {
 
 /// Append the part of `text` that is visible in columns left..left+cols.
 fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usize, cols: usize) !void {
+    return drawStyled(out, gpa, text, &.{}, left, cols);
+}
+
+/// Like drawText, with a style for each byte. `styles` may also be empty.
+fn drawStyled(
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    text: []const u8,
+    styles: []const syntax.Style,
+    left: usize,
+    cols: usize,
+) !void {
+    var current: syntax.Style = .none;
     const right = left + cols;
     var i: usize = 0;
     var col: usize = 0;
@@ -56,6 +70,10 @@ fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usi
             const visible = @min(next, right) -| @max(col, left);
             try out.appendNTimes(gpa, ' ', visible);
         } else if (col >= left) {
+            if (styles.len > 0 and styles[i] != current) {
+                current = styles[i];
+                try out.appendSlice(gpa, current.code());
+            }
             if (c.cp) |cp| switch (cp) {
                 0...0x1f, 0x7f => try out.appendSlice(gpa, &.{ '^', @as(u8, @intCast(cp)) ^ 0x40 }),
                 // Invisible direction controls could reorder the whole screen.
@@ -66,6 +84,7 @@ fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usi
         i += c.len;
         col = next;
     }
+    if (current != .none) try out.appendSlice(gpa, syntax.Style.none.code());
 }
 
 /// Width of the line number column, including the space after it. Zero when
@@ -93,6 +112,10 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
 
     try out.appendSlice(gpa, "\x1b[?25l\x1b[H");
 
+    const highlight = syntax.isZig(ed.path orelse "");
+    var highlighter: syntax.Highlighter = .{};
+    defer highlighter.deinit(gpa);
+
     var start: ?usize = line_start;
     for (ed.top..line) |_| start = ed.lineStart(start.? - 1);
     for (ed.top..ed.top + height) |row| {
@@ -105,7 +128,8 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
                 if (row != line) try out.appendSlice(gpa, "\x1b[m");
             }
             const end = ed.lineEnd(s);
-            try drawText(out, gpa, text[s..end], ed.left, text_cols);
+            const styles = if (highlight) try highlighter.run(gpa, text[s..end]) else &.{};
+            try drawStyled(out, gpa, text[s..end], styles, ed.left, text_cols);
             start = if (end < text.len) end + 1 else null;
         } else try out.append(gpa, '~');
         try out.appendSlice(gpa, "\x1b[K\r\n");
@@ -220,9 +244,15 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
         p.preview_height = height -| 2;
         var lines = mem.splitScalar(u8, try p.preview(), '\n');
         for (0..p.preview_top) |_| _ = lines.next();
+        const highlight = syntax.isZig(p.selectedFile() orelse "");
+        var highlighter: syntax.Highlighter = .{};
+        defer highlighter.deinit(gpa);
         for (0..height -| 2) |i| {
             try moveTo(out, gpa, row + 1 + i, box.col + 1);
-            try drawPadded(out, gpa, lines.next() orelse "", preview_width - 2);
+            const text = lines.next() orelse "";
+            const styles = if (highlight) try highlighter.run(gpa, text) else &.{};
+            try drawStyled(out, gpa, text, styles, 0, preview_width - 2);
+            try out.appendNTimes(gpa, ' ', (preview_width - 2) -| textWidth(text));
         }
     }
     return .{ prompt.row + 1, prompt.col + 1 + used - left };

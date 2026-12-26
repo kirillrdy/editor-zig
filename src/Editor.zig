@@ -9,6 +9,7 @@ const mem = std.mem;
 const display = @import("display.zig");
 const input = @import("input.zig");
 const Picker = @import("Picker.zig");
+const syntax = @import("syntax.zig");
 const Key = input.Key;
 const ctrl = input.ctrl;
 
@@ -169,11 +170,22 @@ fn load(ed: *Editor, path: []const u8) !?[]u8 {
 }
 
 /// <Space>f: pick one of the files tracked by git.
-fn openPicker(ed: *Editor) !void {
-    ed.picker = Picker.init(ed.gpa, ed.io) catch |err| switch (err) {
+fn pickFile(ed: *Editor) !void {
+    ed.picker = Picker.initFiles(ed.gpa, ed.io) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotAGitDirectory => return ed.say("Not in a git directory", .{}),
         else => return ed.say("Cannot run git: {t}", .{err}),
+    };
+    ed.mode = .picker;
+}
+
+/// <Space>s: pick one of the declarations in the text.
+fn pickSymbol(ed: *Editor) !void {
+    if (!mem.endsWith(u8, ed.path orelse "", ".zig"))
+        return ed.say("Symbols are only available for Zig files", .{});
+    ed.picker = Picker.initSymbols(ed.gpa, ed.io, ed.text.items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoSymbols => return ed.say("No symbols", .{}),
     };
     ed.mode = .picker;
 }
@@ -187,7 +199,17 @@ fn pickerKey(ed: *Editor, k: Key) !void {
         ed.picker = null;
         ed.mode = .normal;
     }
-    if (result == .accept) try ed.openPicked(picker.root, picker.selectedFile().?);
+    if (result != .accept) return;
+    const item = picker.selectedItem().?;
+    switch (picker.source) {
+        .files => |root| try ed.openPicked(root, picker.items.items[item]),
+        .symbols => |s| {
+            ed.cursor = s.offsets[item];
+            // Center the line, unless it was in view already.
+            const line = mem.countScalar(u8, ed.text.items[0..ed.cursor], '\n');
+            if (line < ed.top or line >= ed.top + ed.height) ed.top = line -| ed.height / 2;
+        },
+    }
 }
 
 fn openPicked(ed: *Editor, root: []const u8, file: []const u8) !void {
@@ -777,7 +799,8 @@ fn normalKey(ed: *Editor, k: Key) !void {
         },
         ' ' => {
             ed.clearPending();
-            if (k == 'f') return ed.openPicker();
+            if (k == 'f') return ed.pickFile();
+            if (k == 's') return ed.pickSymbol();
             // Not a mapping: space moves right, then the key acts by itself.
             try ed.applyMotion((try ed.motion(' ', n, given)).?);
             ed.goal_col = ed.column(ed.cursor);
@@ -1136,6 +1159,19 @@ test "space without a mapping moves right" {
     try expectKeys("abcd", "2 x", "ab|d");
     try expectKeys("abcd", "d ", "|bcd");
     try expectKeys("abcd\nefgh", " j", "abcd\ne|fgh");
+}
+
+test "jump to a symbol" {
+    var ed: Editor = .init(std.testing.allocator, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(ed.gpa, "const a = 1;\nfn b() void {}\nfn c() void {}");
+    for (" s") |k| try ed.feed(k); // not a Zig file
+    try std.testing.expectEqual(.normal, ed.mode);
+    ed.path = try ed.gpa.dupe(u8, "x.zig");
+    for (" sfunc\x7f\x7f\x7f\x7fb\r") |k| try ed.feed(k);
+    try std.testing.expectEqual(.normal, ed.mode);
+    try std.testing.expectEqual(16, ed.cursor);
+    try std.testing.expect(!ed.modified());
 }
 
 test "modified tracks undo" {

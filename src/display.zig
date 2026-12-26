@@ -4,9 +4,12 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const Editor = @import("Editor.zig");
 const Picker = @import("Picker.zig");
+const symbols = @import("symbols.zig");
 const syntax = @import("syntax.zig");
 
 const tab_width = 8;
+/// Width of the name column when picking symbols.
+const symbol_width = 50;
 
 /// One character of text: `len` bytes drawn as `width` cells. Bytes that are
 /// not valid UTF-8 count as one character each.
@@ -214,15 +217,18 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
             try out.appendNTimes(gpa, ' ', inner);
             continue;
         }
-        const file = p.files.items[p.matches.items[index].file];
+        const item = p.items.items[p.matches.items[index].item];
         const is_selected = index == p.selected;
         if (is_selected) try out.appendSlice(gpa, "\x1b[7m");
         try drawPadded(out, gpa, if (is_selected) "> " else "  ", @min(inner, 2));
-        try drawMatch(out, gpa, p, file, inner -| 2);
+        try drawItem(out, gpa, p, item, is_selected, inner -| 2);
         if (is_selected) try out.appendSlice(gpa, "\x1b[m");
     }
 
-    try drawBox(out, gpa, prompt, "Git Files");
+    try drawBox(out, gpa, prompt, switch (p.source) {
+        .files => "Git Files",
+        .symbols => "LSP Document Symbols",
+    });
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(gpa);
     try line.print(gpa, "> {s}", .{p.query.items});
@@ -232,7 +238,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     try drawText(out, gpa, line.items, left, inner);
     try out.appendNTimes(gpa, ' ', inner -| (used - left));
     line.clearRetainingCapacity();
-    try line.print(gpa, "{d} / {d}", .{ p.matches.items.len, p.files.items.len });
+    try line.print(gpa, "{d} / {d}", .{ p.matches.items.len, p.items.items.len });
     if (used + 1 + line.items.len <= inner) {
         try moveTo(out, gpa, prompt.row + 1, prompt.col + 1 + inner - line.items.len);
         try out.print(gpa, "\x1b[2m{s}\x1b[m", .{line.items});
@@ -242,15 +248,21 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
         const box: Box = .{ .row = row, .col = col + list.width, .height = height, .width = preview_width };
         try drawBox(out, gpa, box, "Grep Preview");
         p.preview_height = height -| 2;
-        var lines = mem.splitScalar(u8, try p.preview(), '\n');
+        const preview = try p.preview();
+        var lines = mem.splitScalar(u8, preview.text, '\n');
         for (0..p.preview_top) |_| _ = lines.next();
-        const highlight = syntax.isZig(p.selectedFile() orelse "");
         var highlighter: syntax.Highlighter = .{};
         defer highlighter.deinit(gpa);
         for (0..height -| 2) |i| {
             try moveTo(out, gpa, row + 1 + i, box.col + 1);
             const text = lines.next() orelse "";
-            const styles = if (highlight) try highlighter.run(gpa, text) else &.{};
+            if (preview.line == p.preview_top + i) {
+                try out.appendSlice(gpa, "\x1b[7m");
+                try drawPadded(out, gpa, text, preview_width - 2);
+                try out.appendSlice(gpa, "\x1b[m");
+                continue;
+            }
+            const styles = if (preview.is_zig) try highlighter.run(gpa, text) else &.{};
             try drawStyled(out, gpa, text, styles, 0, preview_width - 2);
             try out.appendNTimes(gpa, ' ', (preview_width - 2) -| textWidth(text));
         }
@@ -268,10 +280,33 @@ fn drawPadded(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, width: 
     try out.appendNTimes(gpa, ' ', width -| textWidth(text));
 }
 
-/// Like drawPadded, but highlights the characters that match the query.
-fn drawMatch(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, file: []const u8, width: usize) !void {
+/// Draw one line of the results, with the matched characters highlighted.
+fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, item: []const u8, is_selected: bool, width: usize) !void {
     var buf: [256]usize = undefined;
-    const positions = try p.positions(file, &buf);
+    const positions = try p.positions(item, &buf);
+    if (p.source == .files) return drawMatch(out, gpa, item, positions, width);
+
+    // Two columns: the name and, in lower case, the kind.
+    const name, const kind = Picker.splitSymbol(item);
+    const name_width = @min(symbol_width, width);
+    try drawMatch(out, gpa, name, positions, name_width);
+    if (name_width == width) return;
+    try out.append(gpa, ' ');
+    const style: syntax.Style = switch (std.meta.stringToEnum(symbols.Kind, kind).?) {
+        .Constant => .constant,
+        .Field => .member,
+        .Function, .Method => .function,
+        .Variable, .EnumMember => .none,
+    };
+    var lower: [16]u8 = undefined;
+    // A color would end the inverse video of the selected line.
+    if (!is_selected) try out.appendSlice(gpa, style.code());
+    try drawPadded(out, gpa, std.ascii.lowerString(&lower, kind), width - name_width - 1);
+    if (!is_selected) try out.appendSlice(gpa, syntax.Style.none.code());
+}
+
+/// Like drawPadded, but highlights the bytes at `positions`.
+fn drawMatch(out: *std.ArrayList(u8), gpa: Allocator, file: []const u8, positions: []const usize, width: usize) !void {
     var i: usize = 0;
     var col: usize = 0;
     while (i < file.len) {
@@ -319,6 +354,13 @@ test "picker fits any window size" {
     };
     for ("a日") |k| try ed.feed(k);
     try render(&ed, &out, gpa, 24, 80);
+
+    ed.picker.?.deinit();
+    ed.picker = try .initSymbols(gpa, std.testing.io, "const a = 1;\nfn b() void {}\ntest \"日本\" {}");
+    for (1..30) |rows| for ([_]usize{ 1, 2, 20, 55, 65, 70, 119, 120, 260 }) |cols| {
+        out.clearRetainingCapacity();
+        try render(&ed, &out, gpa, rows, cols);
+    };
 }
 
 test drawText {

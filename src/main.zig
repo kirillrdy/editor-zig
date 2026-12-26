@@ -153,4 +153,5 @@ test {
     _ = @import("Picker.zig");
     _ = @import("fzy.zig");
     _ = @import("syntax.zig");
+    _ = @import("symbols.zig");
 }

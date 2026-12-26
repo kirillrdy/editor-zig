@@ -1,5 +1,5 @@
-//! Fuzzy finder over the files tracked by git, modelled on Telescope's
-//! git_files with its default settings.
+//! Fuzzy finder, modelled on Telescope with its default settings. Finds files
+//! tracked by git (git_files), or symbols in the text (lsp_document_symbols).
 const Picker = @This();
 
 const std = @import("std");
@@ -10,16 +10,18 @@ const fzy = @import("fzy.zig");
 const input = @import("input.zig");
 const Key = input.Key;
 const ctrl = input.ctrl;
+const symbols = @import("symbols.zig");
+const syntax = @import("syntax.zig");
 
 const max_preview = 256 * 1024;
 
 gpa: Allocator,
 io: Io,
-/// Top of the git work tree; `files` are relative to it.
-root: []u8,
-/// Backing memory of `files`.
+source: Source,
+/// Backing memory of `items`.
 listing: []u8,
-files: std.ArrayList([]const u8) = .empty,
+/// What the query is matched against: file names, or "name Kind" for symbols.
+items: std.ArrayList([]const u8) = .empty,
 
 query: std.ArrayList(u8) = .empty,
 /// Best match first.
@@ -37,17 +39,35 @@ height: usize = 1,
 preview_height: usize = 1,
 
 preview_text: std.ArrayList(u8) = .empty,
-/// The file that `preview_text` belongs to.
-preview_file: ?usize = null,
+/// The item that the preview was last set up for.
+preview_item: ?usize = null,
 preview_top: usize = 0,
 
-pub const Match = struct { file: usize, score: f64 };
+pub const Source = union(enum) {
+    /// Top of the git work tree; the items are relative to it.
+    files: []u8,
+    symbols: struct {
+        /// The editor's text, which cannot change while the picker is open.
+        text: []const u8,
+        /// Position in `text` of each item.
+        offsets: []usize,
+    },
+
+    fn deinit(source: Source, gpa: Allocator) void {
+        switch (source) {
+            .files => |root| gpa.free(root),
+            .symbols => |s| gpa.free(s.offsets),
+        }
+    }
+};
+
+pub const Match = struct { item: usize, score: f64 };
 
 pub const Result = enum { open, close, accept };
 
-/// Lists the files with git. Fails with error.NotAGitDirectory outside a
+/// Lists files with git. Fails with error.NotAGitDirectory outside a
 /// work tree.
-pub fn init(gpa: Allocator, io: Io) !Picker {
+pub fn initFiles(gpa: Allocator, io: Io) !Picker {
     const top = try git(gpa, io, &.{ "git", "rev-parse", "--show-toplevel" }, null);
     defer gpa.free(top);
     const trimmed = mem.trimEnd(u8, top, "\n");
@@ -57,19 +77,43 @@ pub fn init(gpa: Allocator, io: Io) !Picker {
     const listing = try git(gpa, io, &.{
         "git", "ls-files", "--exclude-standard", "--cached", "-z",
     }, root);
-    return initListing(gpa, io, root, listing);
+    errdefer gpa.free(listing);
+    return initListing(gpa, io, .{ .files = root }, listing);
 }
 
-/// Takes ownership of `root`, and of `listing`: file names ending in NUL.
-fn initListing(gpa: Allocator, io: Io, root: []u8, listing: []u8) !Picker {
-    var p: Picker = .{ .gpa = gpa, .io = io, .root = root, .listing = listing };
+/// Lists the declarations in `text`, which is Zig source and must stay
+/// unchanged while the picker exists. Fails with error.NoSymbols if there
+/// are none.
+pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
+    const source = try mem.concatWithSentinel(gpa, u8, &.{text}, 0);
+    defer gpa.free(source);
+    const found = try symbols.find(gpa, source);
+    defer gpa.free(found);
+    if (found.len == 0) return error.NoSymbols;
+
+    const offsets = try gpa.alloc(usize, found.len);
+    errdefer gpa.free(offsets);
+    var listing: std.ArrayList(u8) = .empty;
+    defer listing.deinit(gpa);
+    for (found, offsets) |symbol, *offset| {
+        offset.* = symbol.offset;
+        try listing.print(gpa, "{s} {t}\x00", .{ symbol.name, symbol.kind });
+    }
+    const owned = try listing.toOwnedSlice(gpa);
+    errdefer gpa.free(owned);
+    return initListing(gpa, io, .{ .symbols = .{ .text = text, .offsets = offsets } }, owned);
+}
+
+/// `listing` holds the items, each ending in NUL. On success the picker owns
+/// `source` and `listing`.
+fn initListing(gpa: Allocator, io: Io, source: Source, listing: []u8) !Picker {
+    var p: Picker = .{ .gpa = gpa, .io = io, .source = source, .listing = listing };
     errdefer {
-        gpa.free(listing);
-        p.files.deinit(gpa);
+        p.items.deinit(gpa);
         p.matches.deinit(gpa);
     }
     var it = mem.tokenizeScalar(u8, listing, 0);
-    while (it.next()) |file| try p.files.append(gpa, file);
+    while (it.next()) |item| try p.items.append(gpa, item);
     try p.update();
     return p;
 }
@@ -87,38 +131,58 @@ fn git(gpa: Allocator, io: Io, argv: []const []const u8, cwd: ?[]const u8) ![]u8
 
 pub fn deinit(p: *Picker) void {
     const gpa = p.gpa;
-    gpa.free(p.root);
+    p.source.deinit(gpa);
     gpa.free(p.listing);
-    p.files.deinit(gpa);
+    p.items.deinit(gpa);
     p.query.deinit(gpa);
     p.matches.deinit(gpa);
     p.scratch.deinit(gpa);
     p.preview_text.deinit(gpa);
 }
 
-/// Name of the selected file relative to `root`.
-pub fn selectedFile(p: *const Picker) ?[]const u8 {
+/// Index of the selected item.
+pub fn selectedItem(p: *const Picker) ?usize {
     if (p.matches.items.len == 0) return null;
-    return p.files.items[p.matches.items[p.selected].file];
+    return p.matches.items[p.selected].item;
 }
 
-/// Match and rank all files against the query.
+const Query = struct { kind: []const u8 = "", pattern: []const u8 };
+
+/// When finding symbols, ":function: abc" limits "abc" to functions.
+fn splitQuery(p: *const Picker) Query {
+    const query = p.query.items;
+    if (p.source == .symbols and query.len > 2 and query[0] == ':') {
+        if (mem.findAnyPos(u8, query, 2, ": ")) |end|
+            return .{ .kind = query[1..end], .pattern = mem.trimStart(u8, query[end + 1 ..], " ") };
+    }
+    return .{ .pattern = query };
+}
+
+/// Splits the item of a symbol into its name and kind.
+pub fn splitSymbol(item: []const u8) struct { []const u8, []const u8 } {
+    return mem.cutScalarLast(u8, item, ' ').?;
+}
+
+/// Match and rank all items against the query.
 fn update(p: *Picker) !void {
     p.matches.clearRetainingCapacity();
     p.selected = 0;
     p.scroll = 0;
-    for (p.files.items, 0..) |file, i| {
-        if (!fzy.hasMatch(p.query.items, file)) continue;
-        const score = try fzy.score(p.gpa, &p.scratch, p.query.items, file, null);
-        try p.matches.append(p.gpa, .{ .file = i, .score = score });
+    const query = p.splitQuery();
+    for (p.items.items, 0..) |item, i| {
+        if (query.kind.len > 0 and
+            std.ascii.findIgnoreCase(splitSymbol(item)[1], query.kind) == null) continue;
+        if (!fzy.hasMatch(query.pattern, item)) continue;
+        const score = try fzy.score(p.gpa, &p.scratch, query.pattern, item, null);
+        try p.matches.append(p.gpa, .{ .item = i, .score = score });
     }
-    // Without a query everything scores the same, and git's order is kept.
-    if (p.query.items.len > 0) mem.sort(Match, p.matches.items, p.*, better);
+    // Without a pattern everything scores the same, and the order is kept.
+    if (query.pattern.len > 0) mem.sort(Match, p.matches.items, p.*, better);
 }
 
 fn better(p: Picker, a: Match, b: Match) bool {
     if (a.score != b.score) return a.score > b.score;
-    return p.files.items[a.file].len < p.files.items[b.file].len;
+    return p.items.items[a.item].len < p.items.items[b.item].len;
 }
 
 /// The list is drawn with the best match at the bottom, so up means worse.
@@ -183,36 +247,59 @@ fn insertKey(p: *Picker, k: Key) !void {
     try p.update();
 }
 
-/// Offsets in `file` that the query matched, for highlighting.
-pub fn positions(p: *Picker, file: []const u8, buf: []usize) ![]const usize {
-    if (p.query.items.len > buf.len) return &.{};
-    const out = buf[0..p.query.items.len];
-    _ = try fzy.score(p.gpa, &p.scratch, p.query.items, file, out);
+/// Offsets in `item` that the query matched, for highlighting.
+pub fn positions(p: *Picker, item: []const u8, buf: []usize) ![]const usize {
+    const pattern = p.splitQuery().pattern;
+    if (pattern.len > buf.len) return &.{};
+    const out = buf[0..pattern.len];
+    _ = try fzy.score(p.gpa, &p.scratch, pattern, item, out);
     return out;
 }
 
-/// The start of the selected file, loaded when first asked for.
-pub fn preview(p: *Picker) ![]const u8 {
-    const file = if (p.matches.items.len > 0) p.matches.items[p.selected].file else null;
-    if (file != p.preview_file) {
-        p.preview_file = file;
-        p.preview_top = 0;
-        p.preview_text.clearRetainingCapacity();
-        if (file) |i| p.loadPreview(p.files.items[i]) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                p.preview_text.clearRetainingCapacity();
-                try p.preview_text.print(p.gpa, "Cannot preview: {t}", .{err});
-            },
-        };
-    }
-    const lines = mem.countScalar(u8, p.preview_text.items, '\n') + 1;
-    p.preview_top = @min(p.preview_top, lines - 1);
-    return p.preview_text.items;
+pub const Preview = struct {
+    text: []const u8,
+    /// Line of `text` to point out.
+    line: ?usize = null,
+    is_zig: bool,
+};
+
+/// The start of the selected file, or the text around the selected symbol.
+pub fn preview(p: *Picker) !Preview {
+    const item = p.selectedItem();
+    const changed = item != p.preview_item;
+    p.preview_item = item;
+    var result: Preview = .{ .text = "", .is_zig = true };
+    if (item) |i| switch (p.source) {
+        .files => {
+            if (changed) try p.loadFile(p.items.items[i]);
+            result.text = p.preview_text.items;
+            result.is_zig = syntax.isZig(p.items.items[i]);
+            if (changed) p.preview_top = 0;
+        },
+        .symbols => |s| {
+            const line = mem.countScalar(u8, s.text[0..s.offsets[i]], '\n');
+            result.text = s.text;
+            result.line = line;
+            if (changed) p.preview_top = line -| p.preview_height / 2;
+        },
+    };
+    p.preview_top = @min(p.preview_top, mem.countScalar(u8, result.text, '\n'));
+    return result;
 }
 
-fn loadPreview(p: *Picker, file: []const u8) !void {
-    const path = try std.fs.path.join(p.gpa, &.{ p.root, file });
+/// Load `preview_text`, with a message instead if that fails.
+fn loadFile(p: *Picker, file: []const u8) !void {
+    p.readFile(file) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            p.preview_text.clearRetainingCapacity();
+            try p.preview_text.print(p.gpa, "Cannot preview: {t}", .{err});
+        },
+    };
+}
+
+fn readFile(p: *Picker, file: []const u8) !void {
+    const path = try std.fs.path.join(p.gpa, &.{ p.source.files, file });
     defer p.gpa.free(path);
     const cwd = Io.Dir.cwd();
     // Check first: opening a pipe would block, and submodules are directories.
@@ -231,32 +318,52 @@ pub fn initTest(names: []const u8) !Picker {
     const gpa = std.testing.allocator;
     const root = try gpa.dupe(u8, "/nonexistent");
     errdefer gpa.free(root);
-    return initListing(gpa, std.testing.io, root, try gpa.dupe(u8, names));
+    const listing = try gpa.dupe(u8, names);
+    errdefer gpa.free(listing);
+    return initListing(gpa, std.testing.io, .{ .files = root }, listing);
+}
+
+fn expectSelected(expected: []const u8, p: *const Picker) !void {
+    try std.testing.expectEqualStrings(expected, p.items.items[p.selectedItem().?]);
+}
+
+test "symbols" {
+    const text = "const Foo = struct {\n    food: u8,\n};\nfn foo() void {}\n";
+    var p: Picker = try .initSymbols(std.testing.allocator, std.testing.io, text);
+    defer p.deinit();
+    try expectSelected("Foo Constant", &p);
+    for ("foo") |k| _ = try p.feed(k);
+    try std.testing.expectEqual(3, p.matches.items.len);
+    _ = try p.feed(ctrl('w'));
+    for (":func: f") |k| _ = try p.feed(k);
+    try std.testing.expectEqual(1, p.matches.items.len);
+    try expectSelected("foo Function", &p);
+    try std.testing.expectEqual(3, (try p.preview()).line);
+    try std.testing.expectError(error.NoSymbols, initSymbols(std.testing.allocator, std.testing.io, "// hi"));
 }
 
 test "filter, move and accept" {
-    const expectEqualStrings = std.testing.expectEqualStrings;
     var p = try initTest("README.md\x00src/domain.zig\x00src/main.zig\x00a/main.zig\x00");
     defer p.deinit();
-    try expectEqualStrings("README.md", p.selectedFile().?);
+    try expectSelected("README.md", &p);
     _ = try p.feed(input.down); // wraps to the worst match
-    try expectEqualStrings("a/main.zig", p.selectedFile().?);
+    try expectSelected("a/main.zig", &p);
 
     for ("main") |k| _ = try p.feed(k);
     try std.testing.expectEqual(3, p.matches.items.len);
-    try expectEqualStrings("a/main.zig", p.selectedFile().?);
+    try expectSelected("a/main.zig", &p);
     _ = try p.feed(input.up);
-    try expectEqualStrings("src/main.zig", p.selectedFile().?);
+    try expectSelected("src/main.zig", &p);
     try std.testing.expectEqual(.accept, try p.feed(input.enter));
 
     for ("zzz") |k| _ = try p.feed(k);
-    try std.testing.expectEqual(null, p.selectedFile());
+    try std.testing.expectEqual(null, p.selectedItem());
     try std.testing.expectEqual(.open, try p.feed(input.enter));
     _ = try p.feed(ctrl('w'));
     try std.testing.expectEqual(4, p.matches.items.len);
 
     try std.testing.expectEqual(.open, try p.feed(input.esc));
     for ("gg") |k| _ = try p.feed(k);
-    try expectEqualStrings("a/main.zig", p.selectedFile().?);
+    try expectSelected("a/main.zig", &p);
     try std.testing.expectEqual(.close, try p.feed(input.esc));
 }

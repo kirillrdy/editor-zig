@@ -3,6 +3,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Editor = @import("Editor.zig");
+const Picker = @import("Picker.zig");
 
 const tab_width = 8;
 
@@ -141,11 +142,153 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
         },
         .insert => try drawText(out, gpa, "-- INSERT --", 0, cols),
         .normal => try drawText(out, gpa, ed.message.items, 0, cols),
+        .picker => {},
     }
-    // Clear the rest of the line, place the cursor, pick bar or block shape.
-    try out.print(gpa, "\x1b[K\x1b[{d};{d}H\x1b[{d} q\x1b[?25h", .{
-        cur_row, cur_col, @as(u8, if (ed.mode == .insert) 6 else 2),
+    try out.appendSlice(gpa, "\x1b[K");
+
+    var bar = ed.mode == .insert;
+    if (ed.picker) |*picker| {
+        cur_row, cur_col = try renderPicker(picker, out, gpa, rows, cols);
+        bar = picker.insert;
+    }
+    // Place the cursor and pick its shape, bar or block.
+    try out.print(gpa, "\x1b[{d};{d}H\x1b[{d} q\x1b[?25h", .{
+        cur_row, cur_col, @as(u8, if (bar) 6 else 2),
     });
+}
+
+/// Screen area, 1-based, including the border.
+const Box = struct { row: usize, col: usize, height: usize, width: usize };
+
+/// Draw the picker over the frame, laid out like Telescope: results above the
+/// prompt, and a preview on the right if the window is wide enough. Returns
+/// the cursor position.
+fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !struct { usize, usize } {
+    const width = @min(@max(cols * 8 / 10, 20), cols);
+    const height = @min(@max(rows * 9 / 10, 6), rows);
+    const row = (rows - height) / 2 + 1;
+    const col = (cols - width) / 2 + 1;
+    const preview_width: usize = if (cols < 120)
+        0
+    else if (width < 150)
+        width * 4 / 10 + 2
+    else if (width < 200) 82 else 122;
+    const list: Box = .{ .row = row, .col = col, .height = height -| 3, .width = width - preview_width };
+    const prompt: Box = .{ .row = row + list.height, .col = col, .height = 3, .width = list.width };
+    const inner = list.width -| 2;
+
+    p.height = @max(list.height -| 2, 1);
+    if (p.selected < p.scroll) p.scroll = p.selected;
+    if (p.selected >= p.scroll + p.height) p.scroll = p.selected - p.height + 1;
+
+    try drawBox(out, gpa, list, "Results");
+    for (0..list.height -| 2) |line| {
+        try moveTo(out, gpa, list.row + 1 + line, list.col + 1);
+        // The best match is at the bottom.
+        const index = p.scroll + (p.height - 1 - line);
+        if (index >= p.matches.items.len) {
+            try out.appendNTimes(gpa, ' ', inner);
+            continue;
+        }
+        const file = p.files.items[p.matches.items[index].file];
+        const is_selected = index == p.selected;
+        if (is_selected) try out.appendSlice(gpa, "\x1b[7m");
+        try drawPadded(out, gpa, if (is_selected) "> " else "  ", @min(inner, 2));
+        try drawMatch(out, gpa, p, file, inner -| 2);
+        if (is_selected) try out.appendSlice(gpa, "\x1b[m");
+    }
+
+    try drawBox(out, gpa, prompt, "Git Files");
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    try line.print(gpa, "> {s}", .{p.query.items});
+    const used = textWidth(line.items);
+    const left = (used + 1) -| @max(inner, 1);
+    try moveTo(out, gpa, prompt.row + 1, prompt.col + 1);
+    try drawText(out, gpa, line.items, left, inner);
+    try out.appendNTimes(gpa, ' ', inner -| (used - left));
+    line.clearRetainingCapacity();
+    try line.print(gpa, "{d} / {d}", .{ p.matches.items.len, p.files.items.len });
+    if (used + 1 + line.items.len <= inner) {
+        try moveTo(out, gpa, prompt.row + 1, prompt.col + 1 + inner - line.items.len);
+        try out.print(gpa, "\x1b[2m{s}\x1b[m", .{line.items});
+    }
+
+    if (preview_width > 0) {
+        const box: Box = .{ .row = row, .col = col + list.width, .height = height, .width = preview_width };
+        try drawBox(out, gpa, box, "Grep Preview");
+        p.preview_height = height -| 2;
+        var lines = mem.splitScalar(u8, try p.preview(), '\n');
+        for (0..p.preview_top) |_| _ = lines.next();
+        for (0..height -| 2) |i| {
+            try moveTo(out, gpa, row + 1 + i, box.col + 1);
+            try drawPadded(out, gpa, lines.next() orelse "", preview_width - 2);
+        }
+    }
+    return .{ prompt.row + 1, prompt.col + 1 + used - left };
+}
+
+fn moveTo(out: *std.ArrayList(u8), gpa: Allocator, row: usize, col: usize) !void {
+    try out.print(gpa, "\x1b[{d};{d}H", .{ row, col });
+}
+
+/// Draw `text` cut or padded to exactly `width` cells.
+fn drawPadded(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, width: usize) !void {
+    try drawText(out, gpa, text, 0, width);
+    try out.appendNTimes(gpa, ' ', width -| textWidth(text));
+}
+
+/// Like drawPadded, but highlights the characters that match the query.
+fn drawMatch(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, file: []const u8, width: usize) !void {
+    var buf: [256]usize = undefined;
+    const positions = try p.positions(file, &buf);
+    var i: usize = 0;
+    var col: usize = 0;
+    while (i < file.len) {
+        const c = charAt(file[i..], 0);
+        if (col + c.width > width) break;
+        const hit = mem.findScalar(usize, positions, i) != null;
+        if (hit) try out.appendSlice(gpa, "\x1b[1;34m");
+        try drawText(out, gpa, file[i..][0..c.len], 0, c.width);
+        if (hit) try out.appendSlice(gpa, "\x1b[22;39m");
+        i += c.len;
+        col += c.width;
+    }
+    try out.appendNTimes(gpa, ' ', width - col);
+}
+
+fn drawBox(out: *std.ArrayList(u8), gpa: Allocator, box: Box, title: []const u8) !void {
+    const inner = box.width -| 2;
+    for (0..box.height) |i| {
+        const top = i == 0;
+        try moveTo(out, gpa, box.row + i, box.col);
+        if (!top and i != box.height - 1) {
+            try out.print(gpa, "│\x1b[{d}G│", .{box.col + box.width - 1});
+            continue;
+        }
+        try out.appendSlice(gpa, if (top) "╭" else "╰");
+        for (0..inner) |_| try out.appendSlice(gpa, "─");
+        try out.appendSlice(gpa, if (top) "╮" else "╯");
+    }
+    if (inner < title.len + 2) return;
+    try moveTo(out, gpa, box.row, box.col + 1 + (inner - title.len - 2) / 2);
+    try out.print(gpa, " {s} ", .{title});
+}
+
+test "picker fits any window size" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    ed.picker = try Picker.initTest("src/main.zig\x00日本語.txt\x00a\tb\x1b\x00");
+    ed.mode = .picker;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for (1..30) |rows| for ([_]usize{ 1, 2, 5, 19, 20, 21, 80, 119, 120, 200, 260 }) |cols| {
+        out.clearRetainingCapacity();
+        try render(&ed, &out, gpa, rows, cols);
+    };
+    for ("a日") |k| try ed.feed(k);
+    try render(&ed, &out, gpa, 24, 80);
 }
 
 test drawText {

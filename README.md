@@ -15,6 +15,7 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 | Edit | `x X s r J`, `p P`, `u`, `Ctrl-R`, `.` |
 | Insert | `i a I A o O`, `Esc` to leave |
 | Search | `/text`, `n`, `N` (plain text, not regex) |
+| Files | `Space f` fuzzy-finds files tracked by git |
 | Commands | `:w [file]`, `:q`, `:wq`, `:x`, `:N` (go to line), `!` to force |
 
 Most commands take a count, e.g. `3dd` or `d2w`.
@@ -24,6 +25,14 @@ Line numbers are relative to the cursor; the cursor's own line shows its real nu
 ## Layout
 
 - `src/Editor.zig`: text, undo, key handling, files. Independent of the terminal.
+- `src/Picker.zig`, `src/fzy.zig`: the file finder and its ranking.
 - `src/display.zig`: character widths and drawing.
 - `src/input.zig`: terminal bytes to keys.
 - `src/main.zig`: raw mode and the main loop.
+
+## File finder
+
+`Space f` behaves like Telescope's `git_files`: type to filter, `Up`/`Down` or
+`Ctrl-P/N` to choose, `Enter` to open, `Ctrl-U/D` to scroll the preview (shown
+from 120 columns). `Esc` switches to normal mode (`j k gg G`, `i`), and a second
+`Esc` closes.

@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const mem = std.mem;
 const display = @import("display.zig");
 const input = @import("input.zig");
+const Picker = @import("Picker.zig");
 const Key = input.Key;
 const ctrl = input.ctrl;
 
@@ -44,6 +45,9 @@ prompt: u8 = ':',
 cmd: std.ArrayList(u8) = .empty,
 search: std.ArrayList(u8) = .empty,
 
+/// Set exactly while the mode is `.picker`.
+picker: ?Picker = null,
+
 /// Partially typed normal mode command: [op_count] op [count] prefix.
 op: Key = 0,
 op_count: usize = 0,
@@ -67,7 +71,7 @@ recording_id: usize = 0,
 repeatable: bool = true,
 replaying: bool = false,
 
-pub const Mode = enum { normal, insert, command };
+pub const Mode = enum { normal, insert, command, picker };
 
 const Edit = struct {
     pos: usize,
@@ -108,6 +112,7 @@ pub fn deinit(ed: *Editor) void {
     ed.recording.deinit(gpa);
     ed.last_change.deinit(gpa);
     if (ed.path) |p| gpa.free(p);
+    if (ed.picker) |*p| p.deinit();
 }
 
 fn clearGroups(stack: *std.ArrayList(Group), gpa: Allocator) void {
@@ -122,22 +127,97 @@ fn say(ed: *Editor, comptime fmt: []const u8, args: anytype) !void {
 
 // ---------------------------------------------------------------- files
 
-/// Load `path` into a freshly initialised editor. A missing file is fine.
+/// Replace the current file with the one at `path`, dropping its undo
+/// history. A missing file is fine. On error nothing changes.
 pub fn open(ed: *Editor, path: []const u8) !void {
+    const gpa = ed.gpa;
+    const bytes = try ed.load(path);
+    errdefer if (bytes) |b| gpa.free(b);
+    const new_path = try gpa.dupe(u8, path);
+
+    if (ed.path) |old| gpa.free(old);
+    ed.path = new_path;
+    ed.text.deinit(gpa);
+    ed.text = if (bytes) |b| .fromOwnedSlice(b) else .empty;
+    const len = ed.text.items.len;
+    ed.loaded_empty = len == 0;
+    ed.final_newline = len == 0 or ed.text.items[len - 1] == '\n';
+    if (len > 0 and ed.final_newline) ed.text.shrinkRetainingCapacity(len - 1);
+
+    clearGroups(&ed.undo_stack, gpa);
+    clearGroups(&ed.redo_stack, gpa);
+    ed.group_open = false;
+    ed.saved_id = ed.stateId();
+    ed.cursor = 0;
+    ed.goal_col = 0;
+    ed.top = 0;
+    ed.left = 0;
+
+    if (bytes == null) return ed.say("\"{s}\" [New]", .{path});
+    try ed.say("\"{s}\" {d} lines", .{ path, ed.lineCount() });
+}
+
+/// Null if the file does not exist.
+fn load(ed: *Editor, path: []const u8) !?[]u8 {
     const cwd = Io.Dir.cwd();
-    ed.path = try ed.gpa.dupe(u8, path);
     const stat = cwd.statFile(ed.io, path, .{}) catch |err| switch (err) {
-        error.FileNotFound => return ed.say("\"{s}\" [New]", .{path}),
+        error.FileNotFound => return null,
         else => return err,
     };
     if (stat.kind != .file) return error.NotARegularFile;
+    return try cwd.readFileAlloc(ed.io, path, ed.gpa, .unlimited);
+}
 
-    const bytes = try cwd.readFileAlloc(ed.io, path, ed.gpa, .unlimited);
-    ed.text = .fromOwnedSlice(bytes);
-    ed.loaded_empty = bytes.len == 0;
-    ed.final_newline = ed.loaded_empty or mem.endsWith(u8, bytes, "\n");
-    if (!ed.loaded_empty and ed.final_newline) ed.text.shrinkRetainingCapacity(bytes.len - 1);
-    try ed.say("\"{s}\" {d} lines", .{ path, ed.lineCount() });
+/// <Space>f: pick one of the files tracked by git.
+fn openPicker(ed: *Editor) !void {
+    ed.picker = Picker.init(ed.gpa, ed.io) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotAGitDirectory => return ed.say("Not in a git directory", .{}),
+        else => return ed.say("Cannot run git: {t}", .{err}),
+    };
+    ed.mode = .picker;
+}
+
+fn pickerKey(ed: *Editor, k: Key) !void {
+    const picker = &ed.picker.?;
+    const result = try picker.feed(k);
+    if (result == .open) return;
+    defer {
+        picker.deinit();
+        ed.picker = null;
+        ed.mode = .normal;
+    }
+    if (result == .accept) try ed.openPicked(picker.root, picker.selectedFile().?);
+}
+
+fn openPicked(ed: *Editor, root: []const u8, file: []const u8) !void {
+    const full = try std.fs.path.join(ed.gpa, &.{ root, file });
+    defer ed.gpa.free(full);
+    if (ed.isCurrentFile(full)) return;
+    if (ed.modified()) return ed.say("Unsaved changes (:w first)", .{});
+
+    // Prefer a path relative to the working directory.
+    var path: []const u8 = full;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.process.currentPath(ed.io, &buf)) |n| {
+        if (mem.cutPrefix(u8, full, buf[0..n])) |rest| {
+            if (rest.len > 1 and rest[0] == '/') path = rest[1..];
+        }
+    } else |_| {}
+    ed.open(path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try ed.say("Cannot open \"{s}\": {t}", .{ path, err }),
+    };
+}
+
+fn isCurrentFile(ed: *Editor, path: []const u8) bool {
+    const cwd = Io.Dir.cwd();
+    var a: [std.fs.max_path_bytes]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const current = ed.path orelse return false;
+    const a_len = cwd.realPathFile(ed.io, current, &a) catch return false;
+    const b_len = cwd.realPathFile(ed.io, path, &b) catch return false;
+    return mem.eql(u8, a[0..a_len], b[0..b_len]);
 }
 
 fn lineCount(ed: *Editor) usize {
@@ -670,6 +750,7 @@ pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
         .normal => try ed.normalKey(k),
         .insert => try ed.insertKey(k),
         .command => try ed.commandKey(k),
+        .picker => try ed.pickerKey(k),
     }
 
     if (!ed.keep_goal) ed.goal_col = ed.column(ed.cursor);
@@ -694,6 +775,18 @@ fn normalKey(ed: *Editor, k: Key) !void {
             ed.clearPending();
             return ed.replaceChars(k, n);
         },
+        ' ' => {
+            ed.clearPending();
+            if (k == 'f') return ed.openPicker();
+            // Not a mapping: space moves right, then the key acts by itself.
+            try ed.applyMotion((try ed.motion(' ', n, given)).?);
+            ed.goal_col = ed.column(ed.cursor);
+            if (!ed.replaying) {
+                ed.recording.clearRetainingCapacity();
+                try ed.recording.append(ed.gpa, k);
+            }
+            return ed.normalKey(k);
+        },
         'g' => return ed.applyMotion(if (k == 'g')
             (try ed.motion('G', n, true)).?
         else
@@ -703,6 +796,11 @@ fn normalKey(ed: *Editor, k: Key) !void {
 
     switch (k) {
         'g', 'f', 'F', 't', 'T' => {
+            ed.prefix = k;
+            return;
+        },
+        // Space is the leader key, except after an operator.
+        ' ' => if (ed.op == 0) {
             ed.prefix = k;
             return;
         },
@@ -1032,6 +1130,14 @@ test "search" {
     try expectKeys("a\nb\nc", ":3\r", "a\nb\n|c");
 }
 
+test "space without a mapping moves right" {
+    try expectKeys("abcd", " x", "a|cd");
+    try expectKeys("abcd", " x.", "a|d");
+    try expectKeys("abcd", "2 x", "ab|d");
+    try expectKeys("abcd", "d ", "|bcd");
+    try expectKeys("abcd\nefgh", " j", "abcd\ne|fgh");
+}
+
 test "modified tracks undo" {
     var ed: Editor = .init(std.testing.allocator, std.testing.io);
     defer ed.deinit();
@@ -1064,7 +1170,9 @@ test "random keys keep the cursor valid and undo restores the text" {
             if (ed.text.items.len > 20_000) break; // counted puts grow fast
             // Numbers under 100 keep repeat counts affordable.
             if (ed.count > 9) ed.count = 9;
-            try ed.feed(codepoints[random.uintLessThan(usize, total)]);
+            const k = codepoints[random.uintLessThan(usize, total)];
+            if (ed.prefix == ' ' and k == 'f') continue; // would run git
+            try ed.feed(k);
             try std.testing.expect(ed.cursor <= ed.text.items.len);
             try std.testing.expect(std.unicode.utf8ValidateSlice(ed.text.items[0..ed.cursor]));
             if (ed.mode == .normal and ed.cursor == ed.lineEnd(ed.cursor))

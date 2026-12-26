@@ -150,4 +150,6 @@ test {
     _ = Editor;
     _ = display;
     _ = input;
+    _ = @import("Picker.zig");
+    _ = @import("fzy.zig");
 }

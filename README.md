@@ -19,6 +19,8 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 
 Most commands take a count, e.g. `3dd` or `d2w`.
 
+Line numbers are relative to the cursor; the cursor's own line shows its real number.
+
 ## Layout
 
 - `src/Editor.zig`: text, undo, key handling, files. Independent of the terminal.

@@ -1,6 +1,7 @@
 //! How text maps to terminal cells, and drawing a frame.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const Editor = @import("Editor.zig");
 
 const tab_width = 8;
@@ -66,28 +67,44 @@ fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usi
     }
 }
 
+/// Width of the line number column, including the space after it. Zero when
+/// the window is too narrow to spare the room.
+fn gutterWidth(line_count: usize, cols: usize) usize {
+    const width = @max(std.fmt.count("{d}", .{line_count}), 3) + 1;
+    return if (cols >= width + 10) @intCast(width) else 0;
+}
+
 /// Scroll so the cursor is visible, then draw the whole screen into `out`.
 pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !void {
     const text = ed.text.items;
+    const gutter = gutterWidth(mem.countScalar(u8, text, '\n') + 1, cols);
+    const text_cols = cols - gutter;
     const height = @max(rows, 3) - 2;
     ed.height = height;
 
     const line_start = ed.lineStart(ed.cursor);
-    const line = std.mem.countScalar(u8, text[0..line_start], '\n');
+    const line = mem.countScalar(u8, text[0..line_start], '\n');
     const col = ed.column(ed.cursor);
     if (line < ed.top) ed.top = line;
     if (line >= ed.top + height) ed.top = line - height + 1;
     if (col < ed.left) ed.left = col;
-    if (col >= ed.left + cols) ed.left = col - cols + 1;
+    if (col >= ed.left + text_cols) ed.left = col - text_cols + 1;
 
     try out.appendSlice(gpa, "\x1b[?25l\x1b[H");
 
     var start: ?usize = line_start;
     for (ed.top..line) |_| start = ed.lineStart(start.? - 1);
-    for (0..height) |_| {
+    for (ed.top..ed.top + height) |row| {
         if (start) |s| {
+            if (gutter > 0) {
+                // Distance from the cursor, or the real number on its own line.
+                const number = if (row == line) line + 1 else @max(row, line) - @min(row, line);
+                if (row != line) try out.appendSlice(gpa, "\x1b[2m");
+                try out.print(gpa, "{d: >[1]} ", .{ number, gutter - 1 });
+                if (row != line) try out.appendSlice(gpa, "\x1b[m");
+            }
             const end = ed.lineEnd(s);
-            try drawText(out, gpa, text[s..end], ed.left, cols);
+            try drawText(out, gpa, text[s..end], ed.left, text_cols);
             start = if (end < text.len) end + 1 else null;
         } else try out.append(gpa, '~');
         try out.appendSlice(gpa, "\x1b[K\r\n");
@@ -109,7 +126,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
 
     // Message or command line.
     var cur_row = line - ed.top + 1;
-    var cur_col = col - ed.left + 1;
+    var cur_col = gutter + col - ed.left + 1;
     switch (ed.mode) {
         .command => {
             const width = 1 + textWidth(ed.cmd.items);
@@ -148,4 +165,29 @@ test drawText {
         try drawText(&out, gpa, case[0], case[1], case[2]);
         try std.testing.expectEqualStrings(case[3], out.items);
     }
+}
+
+test "relative line numbers" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(gpa, "a\nb\nc\nd");
+    for ("jj") |k| try ed.feed(k);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try render(&ed, &out, gpa, 7, 20);
+    try std.testing.expect(mem.startsWith(u8, out.items, "\x1b[?25l\x1b[H" ++
+        "\x1b[2m  2 \x1b[ma\x1b[K\r\n" ++
+        "\x1b[2m  1 \x1b[mb\x1b[K\r\n" ++
+        "  3 c\x1b[K\r\n" ++
+        "\x1b[2m  1 \x1b[md\x1b[K\r\n" ++
+        "~\x1b[K\r\n"));
+    try std.testing.expect(mem.find(u8, out.items, "\x1b[3;5H") != null);
+
+    // Too narrow for numbers.
+    out.clearRetainingCapacity();
+    try render(&ed, &out, gpa, 7, 8);
+    try std.testing.expect(mem.startsWith(u8, out.items, "\x1b[?25l\x1b[Ha\x1b[K\r\n"));
+    try std.testing.expect(mem.find(u8, out.items, "\x1b[3;1H") != null);
 }

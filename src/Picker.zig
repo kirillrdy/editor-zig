@@ -1,5 +1,6 @@
 //! Fuzzy finder, modelled on Telescope with its default settings. Finds files
-//! tracked by git (git_files), or symbols in the text (lsp_document_symbols).
+//! tracked by git (git_files), symbols in the text (lsp_document_symbols), or
+//! places that a language server found (lsp_references, lsp_definitions).
 const Picker = @This();
 
 const std = @import("std");
@@ -14,13 +15,16 @@ const symbols = @import("symbols.zig");
 const syntax = @import("syntax.zig");
 
 const max_preview = 256 * 1024;
+/// More, because the place to show can be anywhere in the file.
+const max_location_preview = 16 * 1024 * 1024;
 
 gpa: Allocator,
 io: Io,
 source: Source,
 /// Backing memory of `items`.
 listing: []u8,
-/// What the query is matched against: file names, or "name Kind" for symbols.
+/// What the query is matched against: file names, "name Kind" for symbols, or
+/// "file:line:column: text" for locations.
 items: std.ArrayList([]const u8) = .empty,
 
 query: std.ArrayList(u8) = .empty,
@@ -52,13 +56,34 @@ pub const Source = union(enum) {
         /// Position in `text` of each item.
         offsets: []usize,
     },
+    locations: Locations,
 
     fn deinit(source: Source, gpa: Allocator) void {
         switch (source) {
             .files => |root| gpa.free(root),
             .symbols => |s| gpa.free(s.offsets),
+            .locations => |l| l.arena.deinit(),
         }
     }
+};
+
+pub const Location = struct {
+    /// Absolute.
+    path: []const u8,
+    line: usize,
+    /// In bytes from the start of the line.
+    offset: usize,
+};
+
+pub const Locations = struct {
+    /// Owns all of this.
+    arena: std.heap.ArenaAllocator,
+    title: []const u8,
+    list: []const Location,
+    /// The file in the editor, whose text may not be saved yet. The text
+    /// cannot change while the picker is open.
+    current_path: []const u8,
+    current_text: []const u8,
 };
 
 pub const Match = struct { item: usize, score: f64 };
@@ -102,6 +127,23 @@ pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
     const owned = try listing.toOwnedSlice(gpa);
     errdefer gpa.free(owned);
     return initListing(gpa, io, .{ .symbols = .{ .text = text, .offsets = offsets } }, owned);
+}
+
+/// `labels` has one item for each location. Takes over `locations` if it
+/// succeeds.
+pub fn initLocations(gpa: Allocator, io: Io, locations: Locations, labels: []const []const u8) !Picker {
+    var listing: std.ArrayList(u8) = .empty;
+    defer listing.deinit(gpa);
+    for (labels) |label| {
+        const start = listing.items.len;
+        try listing.appendSlice(gpa, label);
+        // NUL separates the items.
+        mem.replaceScalar(u8, listing.items[start..], 0, ' ');
+        try listing.append(gpa, 0);
+    }
+    const owned = try listing.toOwnedSlice(gpa);
+    errdefer gpa.free(owned);
+    return initListing(gpa, io, .{ .locations = locations }, owned);
 }
 
 /// `listing` holds the items, each ending in NUL. On success the picker owns
@@ -271,7 +313,7 @@ pub fn preview(p: *Picker) !Preview {
     var result: Preview = .{ .text = "", .is_zig = true };
     if (item) |i| switch (p.source) {
         .files => {
-            if (changed) try p.loadFile(p.items.items[i]);
+            if (changed) try p.loadFile(p.source.files, p.items.items[i], max_preview);
             result.text = p.preview_text.items;
             result.is_zig = syntax.isZig(p.items.items[i]);
             if (changed) p.preview_top = 0;
@@ -282,14 +324,24 @@ pub fn preview(p: *Picker) !Preview {
             result.line = line;
             if (changed) p.preview_top = line -| p.preview_height / 2;
         },
+        .locations => |l| {
+            const location = l.list[i];
+            result.text = if (mem.eql(u8, location.path, l.current_path)) l.current_text else text: {
+                if (changed) try p.loadFile("/", location.path, max_location_preview);
+                break :text p.preview_text.items;
+            };
+            result.line = location.line;
+            result.is_zig = syntax.isZig(location.path);
+            if (changed) p.preview_top = location.line -| p.preview_height / 2;
+        },
     };
     p.preview_top = @min(p.preview_top, mem.countScalar(u8, result.text, '\n'));
     return result;
 }
 
 /// Load `preview_text`, with a message instead if that fails.
-fn loadFile(p: *Picker, file: []const u8) !void {
-    p.readFile(file) catch |err| switch (err) {
+fn loadFile(p: *Picker, dir: []const u8, file: []const u8, limit: usize) !void {
+    p.readFile(dir, file, limit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             p.preview_text.clearRetainingCapacity();
@@ -298,8 +350,8 @@ fn loadFile(p: *Picker, file: []const u8) !void {
     };
 }
 
-fn readFile(p: *Picker, file: []const u8) !void {
-    const path = try std.fs.path.join(p.gpa, &.{ p.source.files, file });
+fn readFile(p: *Picker, dir: []const u8, file: []const u8, limit: usize) !void {
+    const path = try std.fs.path.resolve(p.gpa, &.{ dir, file });
     defer p.gpa.free(path);
     const cwd = Io.Dir.cwd();
     // Check first: opening a pipe would block, and submodules are directories.
@@ -307,7 +359,7 @@ fn readFile(p: *Picker, file: []const u8) !void {
     if (stat.kind != .file) return error.NotARegularFile;
     const f = try cwd.openFile(p.io, path, .{});
     defer f.close(p.io);
-    try p.preview_text.resize(p.gpa, @intCast(@min(stat.size, max_preview)));
+    try p.preview_text.resize(p.gpa, @intCast(@min(stat.size, limit)));
     const n = try f.readPositionalAll(p.io, p.preview_text.items, 0);
     p.preview_text.shrinkRetainingCapacity(n);
     if (mem.findScalar(u8, p.preview_text.items, 0) != null) return error.BinaryFile;
@@ -325,6 +377,30 @@ pub fn initTest(names: []const u8) !Picker {
 
 fn expectSelected(expected: []const u8, p: *const Picker) !void {
     try std.testing.expectEqualStrings(expected, p.items.items[p.selectedItem().?]);
+}
+
+test "locations" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    const list = try arena.allocator().dupe(Location, &.{
+        .{ .path = "/x/a", .line = 1, .offset = 0 },
+        .{ .path = "/nonexistent/b", .line = 7, .offset = 2 },
+    });
+    var p: Picker = try .initLocations(gpa, std.testing.io, .{
+        .arena = arena,
+        .title = "T",
+        .list = list,
+        .current_path = "/x/a",
+        .current_text = "one\ntwo",
+    }, &.{ "a:2:1: two", "b:8:3: \x00 x" });
+    defer p.deinit();
+    try std.testing.expectEqual(2, p.matches.items.len);
+    try std.testing.expectEqualStrings("one\ntwo", (try p.preview()).text);
+    try std.testing.expectEqual(1, (try p.preview()).line);
+    _ = try p.feed(input.up);
+    try std.testing.expect(mem.startsWith(u8, (try p.preview()).text, "Cannot preview"));
+    for (":x") |k| _ = try p.feed(k); // not a filter for kinds
+    try expectSelected("b:8:3:   x", &p);
 }
 
 test "symbols" {

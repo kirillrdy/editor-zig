@@ -1,6 +1,6 @@
-//! Language server client: runs the server for the current file, and asks it
-//! for completions and definitions, and passes on the errors it finds. Never
-//! blocks: main.zig polls the pipes, and calls `receive` and `update`.
+//! Language server client: runs the server for the current file, asks it for
+//! completions, definitions and references, and passes on the errors it finds.
+//! Never blocks: main.zig polls the pipes, and calls `receive` and `update`.
 const Lsp = @This();
 
 const std = @import("std");
@@ -10,6 +10,7 @@ const Io = std.Io;
 const Allocator = mem.Allocator;
 const Value = std.json.Value;
 const Editor = @import("Editor.zig");
+const Picker = @import("Picker.zig");
 const Completion = @import("Completion.zig");
 const Diagnostics = @import("Diagnostics.zig");
 
@@ -34,7 +35,7 @@ next_id: i64 = 1,
 
 document: ?Document = null,
 completion_request: ?Request = null,
-definition_request: ?Request = null,
+lookup_request: ?Request = null,
 
 const Server = struct {
     argv: []const []const u8,
@@ -125,11 +126,11 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
     const doc = &lsp.document.?;
     const language = doc.language orelse {
         ed.completion_wanted = false;
-        if (ed.definition_wanted) try ed.say("No language server for this file", .{});
-        ed.definition_wanted = false;
+        if (ed.lookup_wanted != null) try ed.say("No language server for this file", .{});
+        ed.lookup_wanted = null;
         return;
     };
-    if (ed.definition_wanted) try ed.say("Looking for the definition...", .{});
+    if (ed.lookup_wanted) |lookup| try ed.say("Looking for the {t}...", .{lookup});
     if (!lsp.ready) return; // requests wait
     if (!doc.opened) {
         const text = try lsp.documentText(ed);
@@ -153,20 +154,22 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
     }
     if (ed.completion_wanted) {
         ed.completion_wanted = false;
-        lsp.completion_request = try lsp.ask(ed, "textDocument/completion");
+        lsp.completion_request = try lsp.ask(ed, "textDocument/completion", null);
     }
-    if (ed.definition_wanted) {
+    if (ed.lookup_wanted) |lookup| {
         // Stays wanted until the answer; any key takes it back.
-        if (lsp.definition_request == null)
-            lsp.definition_request = try lsp.ask(ed, "textDocument/definition");
-    } else lsp.definition_request = null;
+        if (lsp.lookup_request == null) lsp.lookup_request = switch (lookup) {
+            .definition => try lsp.ask(ed, "textDocument/definition", null),
+            .references => try lsp.ask(ed, "textDocument/references", .{ .includeDeclaration = true }),
+        };
+    } else lsp.lookup_request = null;
 }
 
 fn switchTo(lsp: *Lsp, ed: *Editor, path: []const u8) !void {
     const gpa = lsp.gpa;
     ed.completion_triggers = "";
     lsp.completion_request = null;
-    lsp.definition_request = null;
+    lsp.lookup_request = null;
     if (lsp.document) |doc| if (doc.opened)
         try lsp.notify("textDocument/didClose", .{ .textDocument = .{ .uri = doc.uri } });
     lsp.freeDocument();
@@ -242,8 +245,10 @@ fn syncText(lsp: *Lsp, ed: *Editor) !void {
     });
 }
 
-/// Send a request about the text at the cursor.
-fn ask(lsp: *Lsp, ed: *Editor, method: []const u8) !Request {
+const ReferenceContext = struct { includeDeclaration: bool };
+
+/// Send a request about the text at the cursor. `context` is for references.
+fn ask(lsp: *Lsp, ed: *Editor, method: []const u8, context: ?ReferenceContext) !Request {
     try lsp.syncText(ed);
     const doc = &lsp.document.?;
     const start = ed.lineStart(ed.cursor);
@@ -260,6 +265,7 @@ fn ask(lsp: *Lsp, ed: *Editor, method: []const u8) !Request {
         .params = .{
             .textDocument = .{ .uri = doc.uri },
             .position = .{ .line = request.line, .character = request.character },
+            .context = context,
         },
     });
     return request;
@@ -314,7 +320,7 @@ fn stop(lsp: *Lsp) void {
     lsp.server = null;
     lsp.ready = false;
     lsp.completion_request = null;
-    lsp.definition_request = null;
+    lsp.lookup_request = null;
     lsp.incoming.clearRetainingCapacity();
     lsp.outgoing.clearRetainingCapacity();
     lsp.triggers.clearRetainingCapacity();
@@ -362,7 +368,7 @@ fn notify(lsp: *Lsp, method: []const u8, params: anytype) !void {
 
 /// Queue a message; `flush` writes it.
 fn send(lsp: *Lsp, message: anytype) !void {
-    const body = try std.json.Stringify.valueAlloc(lsp.gpa, message, .{});
+    const body = try std.json.Stringify.valueAlloc(lsp.gpa, message, .{ .emit_null_optional_fields = false });
     defer lsp.gpa.free(body);
     try lsp.outgoing.print(lsp.gpa, "Content-Length: {d}\r\n\r\n", .{body.len});
     try lsp.outgoing.appendSlice(lsp.gpa, body);
@@ -458,10 +464,13 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
     const result = get(message, "result") orelse .null;
 
     if (id.integer == 0) return lsp.initialized(result);
-    if (lsp.definition_request) |request| if (request.id == id.integer) {
-        lsp.definition_request = null;
-        ed.definition_wanted = false;
-        return lsp.goToDefinition(ed, result);
+    if (lsp.lookup_request) |request| if (request.id == id.integer) {
+        lsp.lookup_request = null;
+        const lookup = ed.lookup_wanted orelse return;
+        ed.lookup_wanted = null;
+        ed.message.clearRetainingCapacity();
+        keep_arena = try lsp.finishLookup(ed, lookup, result, &arena);
+        return;
     };
     const request = lsp.completion_request orelse return;
     if (request.id != id.integer) return; // superseded by a newer request
@@ -512,24 +521,84 @@ fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.Aren
     return .init(arena.*, items.items);
 }
 
-/// `result` is a location, a list of them, or null.
-fn goToDefinition(lsp: *Lsp, ed: *Editor, result: Value) !void {
-    const list = array(result);
-    const location = if (list.len > 0) list[0] else result;
-    // Some servers send the newer LocationLink.
-    const uri = string(location, "uri") orelse string(location, "targetUri") orelse
-        return ed.say("No definition found", .{});
-    const range = get(location, "range") orelse get(location, "targetSelectionRange") orelse .null;
-    const target = position(get(range, "start")) orelse Position{ .line = 0, .character = 0 };
+/// Jump to the place that was found, or let the user pick if there are more.
+/// `result` is a location, a list of them, or null. Returns whether `arena`
+/// was taken over.
+fn finishLookup(
+    lsp: *Lsp,
+    ed: *Editor,
+    lookup: Editor.Lookup,
+    result: Value,
+    arena: *std.heap.ArenaAllocator,
+) !bool {
+    const a = arena.allocator();
+    const title = switch (lookup) {
+        .definition => "LSP Definitions",
+        .references => "LSP References",
+    };
+    const doc = lsp.document orelse return false;
+    const current_path = try uriPath(a, doc.uri) orelse return false;
+    const current_line = mem.countScalar(u8, ed.text.items[0..ed.cursor], '\n');
 
-    const path = try uriPath(lsp.gpa, uri) orelse return ed.say("Cannot open {s}", .{uri});
-    defer lsp.gpa.free(path);
-    ed.message.clearRetainingCapacity();
-    if (!try ed.jumpToFile(path)) return;
-    const start = ed.lineOffset(target.line);
-    const line = ed.text.items[start..ed.lineEnd(start)];
-    ed.placeCursor(start + lsp.bytes(line, target.character));
-    if (list.len > 1) try ed.say("First of {d} definitions", .{list.len});
+    var files: std.StringHashMapUnmanaged(File) = .empty;
+    try files.put(a, current_path, .{
+        .text = ed.text.items,
+        .starts = try lineStarts(a, ed.text.items),
+    });
+    var locations: std.ArrayList(Picker.Location) = .empty;
+    var labels: std.ArrayList([]const u8) = .empty;
+    const list = if (result == .array) result.array.items else (&result)[0..1];
+    for (list) |value| {
+        // Some servers send the newer LocationLink.
+        const uri = string(value, "uri") orelse string(value, "targetUri") orelse continue;
+        const range = get(value, "range") orelse get(value, "targetSelectionRange") orelse continue;
+        const at = position(get(range, "start")) orelse continue;
+        const path = try uriPath(a, uri) orelse continue;
+        // Like Telescope, leave out the reference we are looking at.
+        if (lookup == .references and at.line == current_line and mem.eql(u8, path, current_path)) continue;
+
+        const entry = try files.getOrPut(a, path);
+        if (!entry.found_existing) entry.value_ptr.* = try lsp.readFile(a, path);
+        const file = entry.value_ptr.*;
+        var location: Picker.Location = .{ .path = path, .line = at.line, .offset = 0 };
+        var text: []const u8 = "";
+        if (at.line < file.starts.len) {
+            const start = file.starts[at.line];
+            location.offset = lsp.offset(file.text, file.starts, at) - start;
+            text = file.text[start .. mem.findScalarPos(u8, file.text, start, '\n') orelse file.text.len];
+        }
+        try locations.append(a, location);
+        try labels.append(a, try std.fmt.allocPrint(a, "{s}:{d}:{d}: {s}", .{
+            ed.relativePath(path), location.line + 1, location.offset + 1, mem.trim(u8, text, " \t\r"),
+        }));
+    }
+
+    switch (locations.items.len) {
+        0 => try ed.say("No {s} found", .{title}),
+        1 => try ed.goTo(locations.items[0]),
+        else => {
+            try ed.pickLocation(.{
+                .arena = arena.*,
+                .title = title,
+                .list = locations.items,
+                .current_path = current_path,
+                .current_text = ed.text.items,
+            }, labels.items);
+            return true;
+        },
+    }
+    return false;
+}
+
+const File = struct { text: []const u8, starts: []const usize };
+
+/// Empty if the file cannot be read.
+fn readFile(lsp: *Lsp, arena: Allocator, path: []const u8) !File {
+    const text = Io.Dir.cwd().readFileAlloc(lsp.io, path, arena, .limited(max_message)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "",
+    };
+    return .{ .text = text, .starts = try lineStarts(arena, text) };
 }
 
 /// Servers may wait for an answer to their requests, even if it says nothing.
@@ -790,7 +859,17 @@ test "definition response" {
                 \\{{"id":3,"result":[{{"uri":"file://{s}/{s}","range":{{"start":{{"line":1,"character":4}}}}}}]}}
             , .{ base, file });
             defer l.gpa.free(body);
-            l.definition_request = .{ .id = 3, .line = 0, .character = 0 };
+            // As update() does when the editor switches files.
+            const full = try std.fs.path.join(l.gpa, &.{ base, std.fs.path.basename(e.path.?) });
+            defer l.gpa.free(full);
+            l.freeDocument();
+            l.document = .{
+                .path = try l.gpa.dupe(u8, e.path.?),
+                .uri = try fileUri(l.gpa, full),
+                .opened = true,
+            };
+            l.lookup_request = .{ .id = 3, .line = 0, .character = 0 };
+            e.lookup_wanted = .definition;
             try l.handle(e, body);
         }
     };
@@ -808,11 +887,33 @@ test "definition response" {
     try std.testing.expect(mem.endsWith(u8, ed.path.?, "a"));
     try std.testing.expectEqual(6, ed.cursor);
 
-    lsp.definition_request = .{ .id = 4, .line = 0, .character = 0 };
+    lsp.lookup_request = .{ .id = 4, .line = 0, .character = 0 };
+    ed.lookup_wanted = .definition;
     try lsp.handle(&ed,
         \\{"id":4,"result":null}
     );
-    try std.testing.expectEqualStrings("No definition found", ed.message.items);
+    try std.testing.expectEqualStrings("No LSP Definitions found", ed.message.items);
+
+    // References: the one on the current line, the 2nd, is left out.
+    const body = try std.fmt.allocPrint(gpa,
+        \\{{"id":5,"result":[
+        \\ {{"uri":"file://{0s}/a","range":{{"start":{{"line":0,"character":1}}}}}},
+        \\ {{"uri":"file://{0s}/a","range":{{"start":{{"line":1,"character":0}}}}}},
+        \\ {{"uri":"file://{0s}/gone","range":{{"start":{{"line":5,"character":3}}}}}},
+        \\ {{"uri":"file://{0s}/b","range":{{"start":{{"line":1,"character":2}}}}}}]}}
+    , .{dir});
+    defer gpa.free(body);
+    lsp.freeDocument();
+    lsp.document = .{ .path = try gpa.dupe(u8, a), .uri = try fileUri(gpa, a), .opened = true };
+    lsp.lookup_request = .{ .id = 5, .line = 1, .character = 0 };
+    ed.lookup_wanted = .references;
+    try lsp.handle(&ed, body);
+    try std.testing.expectEqual(3, ed.picker.?.items.items.len);
+    try std.testing.expect(mem.endsWith(u8, ed.picker.?.items.items[0], "/a:1:2: one"));
+    try std.testing.expect(mem.endsWith(u8, ed.picker.?.items.items[2], "/b:2:3: é here"));
+    for ("here\r") |k| try ed.feed(k);
+    try std.testing.expect(mem.endsWith(u8, ed.path.?, "b"));
+    try std.testing.expect(mem.startsWith(u8, ed.text.items[ed.cursor..], "é here"));
 }
 
 test "completion response" {

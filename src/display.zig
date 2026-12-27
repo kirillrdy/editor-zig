@@ -320,6 +320,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     try drawBox(out, gpa, prompt, switch (p.source) {
         .files => "Git Files",
         .symbols => "LSP Document Symbols",
+        .locations => |l| l.title,
     });
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(gpa);
@@ -450,7 +451,7 @@ fn drawPadded(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, width: 
 fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, item: []const u8, is_selected: bool, width: usize) !void {
     var buf: [256]usize = undefined;
     const positions = try p.positions(item, &buf);
-    if (p.source == .files) return drawMatch(out, gpa, item, positions, width);
+    if (p.source != .symbols) return drawMatch(out, gpa, item, positions, width);
 
     // Two columns: the name and, in lower case, the kind.
     const name, const kind = Picker.splitSymbol(item);

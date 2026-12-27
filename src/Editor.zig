@@ -68,8 +68,8 @@ new_diagnostics: ?Diagnostics = null,
 /// Goes up whenever the file is saved.
 save_count: usize = 0,
 
-/// Tells Lsp.zig to look up the definition of what is at the cursor.
-definition_wanted: bool = false,
+/// Tells Lsp.zig to look something up about the name at the cursor.
+lookup_wanted: ?Lookup = null,
 
 /// Places that were jumped away from, for Ctrl-O and Ctrl-I.
 jumps: std.ArrayList(Jump) = .empty,
@@ -106,6 +106,8 @@ last_change: std.ArrayList(Key) = .empty,
 recording_id: usize = 0,
 repeatable: bool = true,
 replaying: bool = false,
+
+pub const Lookup = enum { definition, references };
 
 pub const Mode = enum { normal, insert, command, picker };
 
@@ -258,11 +260,25 @@ fn pickerKey(ed: *Editor, k: Key) !void {
             defer ed.gpa.free(full);
             _ = try ed.jumpToFile(full);
         },
+        .locations => |l| try ed.goTo(l.list[item]),
         .symbols => |s| {
             try ed.pushJump();
             ed.placeCursor(s.offsets[item]);
         },
     }
+}
+
+/// Let the user pick one of several places. Takes over `locations` if it
+/// succeeds.
+pub fn pickLocation(ed: *Editor, locations: Picker.Locations, labels: []const []const u8) !void {
+    ed.picker = try .initLocations(ed.gpa, ed.io, locations, labels);
+    ed.mode = .picker;
+}
+
+/// Jump to a place, in this file or another.
+pub fn goTo(ed: *Editor, location: Picker.Location) !void {
+    if (!try ed.jumpToFile(location.path)) return;
+    ed.placeCursor(ed.jumpOffset(.{ .path = null, .line = location.line, .offset = location.offset }));
 }
 
 /// Switch to the file with this absolute path, if it is not the current one,
@@ -272,17 +288,17 @@ pub fn jumpToFile(ed: *Editor, full: []const u8) !bool {
         try ed.pushJump();
         return true;
     }
-    // Prefer a path relative to the working directory.
-    var path: []const u8 = full;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (std.process.currentPath(ed.io, &buf)) |n| {
-        if (mem.cutPrefix(u8, full, buf[0..n])) |rest| {
-            if (rest.len > 1 and rest[0] == '/') path = rest[1..];
-        }
-    } else |_| {}
     if (!try ed.mayLeave()) return false;
     try ed.pushJump();
-    return ed.tryOpen(path);
+    return ed.tryOpen(ed.relativePath(full));
+}
+
+/// The part of an absolute path below the working directory, if it is there.
+pub fn relativePath(ed: *const Editor, full: []const u8) []const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.currentPath(ed.io, &buf) catch return full;
+    const rest = mem.cutPrefix(u8, full, buf[0..n]) orelse return full;
+    return if (rest.len > 1 and rest[0] == '/') rest[1..] else full;
 }
 
 fn mayLeave(ed: *Editor) !bool {
@@ -916,7 +932,7 @@ fn idle(ed: *const Editor) bool {
 
 /// Handle one key press.
 pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
-    ed.definition_wanted = false;
+    ed.lookup_wanted = null;
     if (!ed.replaying) {
         if (ed.idle()) {
             ed.recording.clearRetainingCapacity();
@@ -1025,9 +1041,9 @@ fn normalKey(ed: *Editor, k: Key) !void {
             }
             return ed.normalKey(k);
         },
-        'g' => if (k == 'd' and ed.op == 0) {
+        'g' => if ((k == 'd' or k == 'r') and ed.op == 0) {
             ed.clearPending();
-            ed.definition_wanted = true;
+            ed.lookup_wanted = if (k == 'd') .definition else .references;
             return;
         } else {
             if (k == 'g' and ed.op == 0) try ed.pushJump();

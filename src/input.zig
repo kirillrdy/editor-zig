@@ -15,6 +15,9 @@ pub const end: Key = 0x110006;
 pub const page_up: Key = 0x110007;
 pub const page_down: Key = 0x110008;
 pub const delete: Key = 0x110009;
+/// Pasted text comes between these two.
+pub const paste_start: Key = 0x11000a;
+pub const paste_end: Key = 0x11000b;
 
 pub const esc: Key = 0x1b;
 pub const enter: Key = '\r';
@@ -83,6 +86,8 @@ fn tildeKey(params: []const u8) Key {
     if (eql(u8, params, "3")) return delete;
     if (eql(u8, params, "5")) return page_up;
     if (eql(u8, params, "6")) return page_down;
+    if (eql(u8, params, "200")) return paste_start;
+    if (eql(u8, params, "201")) return paste_end;
     return none;
 }
 

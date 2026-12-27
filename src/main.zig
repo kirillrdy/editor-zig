@@ -132,13 +132,13 @@ fn enterRawMode() !void {
 
     try posix.tcsetattr(stdin, .FLUSH, raw);
     saved_termios = original;
-    writeRaw("\x1b[?1049h"); // alternate screen
+    writeRaw("\x1b[?1049h\x1b[?2004h"); // alternate screen, bracketed paste
 }
 
 fn restoreTerminal() void {
     const original = saved_termios orelse return;
     saved_termios = null;
-    writeRaw("\x1b[0 q\x1b[?25h\x1b[?1049l");
+    writeRaw("\x1b[0 q\x1b[?25h\x1b[?2004l\x1b[?1049l");
     posix.tcsetattr(stdin, .FLUSH, original) catch {};
 }
 

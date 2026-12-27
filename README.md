@@ -21,6 +21,10 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 
 Most commands take a count, e.g. `3dd` or `d2w`.
 
+New lines keep the indentation. In Zig files they go one level deeper after an
+opening bracket, and a closing bracket lines up with its opening line. Pasted
+text is inserted unchanged.
+
 Line numbers are relative to the cursor; the cursor's own line shows its real number.
 
 ## Layout

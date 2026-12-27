@@ -33,6 +33,11 @@ final_newline: bool = true,
 loaded_empty: bool = true,
 
 mode: Mode = .normal,
+/// The line was just started, and holds nothing but automatic indentation.
+only_indent: bool = false,
+/// Between paste_start and paste_end, when keys collect in `paste`.
+pasting: bool = false,
+paste: std.ArrayList(u8) = .empty,
 message: std.ArrayList(u8) = .empty,
 quit: bool = false,
 
@@ -109,6 +114,7 @@ pub fn deinit(ed: *Editor) void {
     ed.message.deinit(gpa);
     ed.cmd.deinit(gpa);
     ed.search.deinit(gpa);
+    ed.paste.deinit(gpa);
     ed.register.deinit(gpa);
     ed.recording.deinit(gpa);
     ed.last_change.deinit(gpa);
@@ -752,7 +758,7 @@ fn clearPending(ed: *Editor) void {
 
 /// Whether the next key starts a new command.
 fn idle(ed: *const Editor) bool {
-    return ed.mode == .normal and ed.op == 0 and ed.count == 0 and ed.prefix == 0;
+    return ed.mode == .normal and !ed.pasting and ed.op == 0 and ed.count == 0 and ed.prefix == 0;
 }
 
 /// Handle one key press.
@@ -768,7 +774,14 @@ pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
     }
     ed.keep_goal = false;
 
-    switch (ed.mode) {
+    if (ed.pasting) {
+        if (k != input.paste_end) return ed.pasteKey(k);
+        ed.pasting = false;
+        try ed.finishPaste();
+    } else if (k == input.paste_start) {
+        ed.pasting = true;
+        ed.paste.clearRetainingCapacity();
+    } else switch (ed.mode) {
         .normal => try ed.normalKey(k),
         .insert => try ed.insertKey(k),
         .command => try ed.commandKey(k),
@@ -780,6 +793,52 @@ pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
         ed.group_open = false;
         if (!ed.replaying and ed.repeatable and ed.stateId() != ed.recording_id)
             mem.swap(std.ArrayList(Key), &ed.recording, &ed.last_change);
+    }
+}
+
+fn pasteKey(ed: *Editor, k: Key) !void {
+    if (k > 0x10ffff or (k < 0x20 and k != input.enter and k != '\n' and k != '\t')) return;
+    // Terminals send line breaks as \r, \n or both.
+    const items = ed.paste.items;
+    if (k == '\n' and items.len > 0 and items[items.len - 1] == '\r') {
+        items[items.len - 1] = '\n';
+        return;
+    }
+    var buf: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(k, &buf) catch return;
+    try ed.paste.appendSlice(ed.gpa, buf[0..len]);
+}
+
+/// Insert the pasted text as it is, without automatic indentation, and
+/// without running it as commands in normal mode.
+fn finishPaste(ed: *Editor) !void {
+    const bytes = ed.paste.items;
+    mem.replaceScalar(u8, bytes, '\r', '\n');
+    switch (ed.mode) {
+        .insert => {
+            ed.only_indent = false;
+            try ed.insertBytes(bytes);
+        },
+        .normal => {
+            ed.clearPending();
+            if (bytes.len == 0) return;
+            const pos = if (ed.cursor < ed.lineEnd(ed.cursor)) ed.next(ed.cursor) else ed.cursor;
+            try ed.replace(pos, 0, bytes);
+            ed.cursor = ed.prev(pos + bytes.len);
+            ed.clampCursor();
+        },
+        .command, .picker => {
+            var i: usize = 0;
+            while (i < bytes.len) {
+                const c = display.charAt(bytes[i..], 0);
+                i += c.len;
+                const k = c.cp orelse continue;
+                if (k < 0x20) continue;
+                if (ed.picker) |*picker| {
+                    if (picker.insert) _ = try picker.feed(k);
+                } else try ed.commandKey(k);
+            }
+        },
     }
 }
 
@@ -878,18 +937,8 @@ fn normalKey(ed: *Editor, k: Key) !void {
             ed.cursor = ed.lineEnd(ed.cursor);
             ed.mode = .insert;
         },
-        'o' => {
-            const end = ed.lineEnd(ed.cursor);
-            try ed.replace(end, 0, "\n");
-            ed.cursor = end + 1;
-            ed.mode = .insert;
-        },
-        'O' => {
-            const start = ed.lineStart(ed.cursor);
-            try ed.replace(start, 0, "\n");
-            ed.cursor = start;
-            ed.mode = .insert;
-        },
+        'o' => try ed.openLine(true),
+        'O' => try ed.openLine(false),
 
         'u' => {
             ed.repeatable = false;
@@ -928,6 +977,139 @@ fn normalKey(ed: *Editor, k: Key) !void {
     }
 }
 
+/// Start a line below or above, indented to fit the current one.
+fn openLine(ed: *Editor, below: bool) !void {
+    const start = ed.lineStart(ed.cursor);
+    const end = ed.lineEnd(start);
+    const first = ed.firstNonBlank(start);
+    const deeper = if (below)
+        try ed.endsWithOpener(start, end)
+    else
+        ed.isZig() and first < end and isCloser(ed.text.items[first]);
+    const indent = try ed.indentation(start, first, deeper);
+    defer ed.gpa.free(indent);
+
+    // The cursor moves after the edit, so that undo restores it.
+    const pos = if (below) end else start;
+    try ed.replace(pos, 0, "\n");
+    ed.cursor = if (below) pos + 1 else pos;
+    try ed.insertBytes(indent);
+    ed.mode = .insert;
+    ed.only_indent = true;
+}
+
+/// Enter in insert mode. `was_indent` says the line has only automatic
+/// indentation, which moves to the new line.
+fn breakLine(ed: *Editor, was_indent: bool) !void {
+    const start = ed.lineStart(ed.cursor);
+    const end = ed.lineEnd(start);
+    const first = ed.firstNonBlank(start);
+    if (ed.cursor <= first and first < end) {
+        // Before the text: move the line down as it is.
+        try ed.replace(start, 0, "\n");
+        ed.cursor += 1;
+        return;
+    }
+    // Blanks at the break are replaced by the indentation.
+    var rest = ed.cursor;
+    while (rest < end and (ed.text.items[rest] == ' ' or ed.text.items[rest] == '\t')) rest += 1;
+
+    const closing = if (ed.isZig() and rest < end and isCloser(ed.text.items[rest]))
+        try ed.openerIndentation(ed.cursor)
+    else
+        null;
+    const indent = closing orelse
+        try ed.indentation(start, @min(first, ed.cursor), try ed.endsWithOpener(start, ed.cursor));
+    defer ed.gpa.free(indent);
+
+    const from = if (was_indent) start else ed.cursor;
+    try ed.replace(from, rest - from, "");
+    ed.cursor = from;
+    try ed.insertBytes("\n");
+    try ed.insertBytes(indent);
+    ed.only_indent = rest == end;
+}
+
+/// Before typing a closing bracket: if it comes first on its line, indent it
+/// like the line of the opening one.
+fn alignCloser(ed: *Editor) !void {
+    const start = ed.lineStart(ed.cursor);
+    if (!ed.isZig() or ed.cursor > ed.firstNonBlank(start)) return;
+    const indent = try ed.openerIndentation(start) orelse return;
+    defer ed.gpa.free(indent);
+    if (mem.eql(u8, indent, ed.text.items[start..ed.cursor])) return;
+    try ed.replace(start, ed.cursor - start, "");
+    ed.cursor = start;
+    try ed.insertBytes(indent);
+}
+
+fn isZig(ed: *const Editor) bool {
+    return syntax.isZig(ed.path orelse "");
+}
+
+fn isOpener(c: u8) bool {
+    return c == '{' or c == '(' or c == '[';
+}
+
+fn isCloser(c: u8) bool {
+    return c == '}' or c == ')' or c == ']';
+}
+
+/// Copy of the blanks at start..end, plus one level if `deeper`.
+fn indentation(ed: *Editor, start: usize, end: usize, deeper: bool) ![]u8 {
+    const text = ed.text.items;
+    const blanks = text[start..end];
+    const tabs = if (blanks.len > 0)
+        blanks[blanks.len - 1] == '\t'
+    else
+        mem.find(u8, text, "\n\t") != null;
+    const level: []const u8 = if (!deeper) "" else if (tabs) "\t" else "    ";
+    return mem.concat(ed.gpa, u8, &.{ blanks, level });
+}
+
+/// Whether Zig code in start..end, part of one line, ends with an opening
+/// bracket. A comment after it does not matter.
+fn endsWithOpener(ed: *Editor, start: usize, end: usize) !bool {
+    if (!ed.isZig()) return false;
+    var highlighter: syntax.Highlighter = .{};
+    defer highlighter.deinit(ed.gpa);
+    const line = ed.text.items[start..end];
+    const styles = try highlighter.run(ed.gpa, line);
+    var i = styles.len;
+    while (i > 0) {
+        i -= 1;
+        if (styles[i] == .comment or std.ascii.isWhitespace(line[i])) continue;
+        return styles[i] == .punctuation and isOpener(line[i]);
+    }
+    return false;
+}
+
+/// Copy of the indentation of the line with the innermost bracket that is
+/// still open at `pos`. Null if there is none.
+fn openerIndentation(ed: *Editor, pos: usize) !?[]u8 {
+    var highlighter: syntax.Highlighter = .{};
+    defer highlighter.deinit(ed.gpa);
+    var depth: usize = 0;
+    var end = pos;
+    while (true) {
+        const start = ed.lineStart(end);
+        const line = ed.text.items[start..end];
+        // Looking at styles skips brackets in strings and comments.
+        const styles = try highlighter.run(ed.gpa, line);
+        var i = styles.len;
+        while (i > 0) {
+            i -= 1;
+            if (styles[i] != .punctuation) continue;
+            if (isCloser(line[i])) depth += 1;
+            if (!isOpener(line[i])) continue;
+            if (depth == 0) return try ed.gpa.dupe(u8, ed.text.items[start..ed.firstNonBlank(start)]);
+            depth -= 1;
+        }
+        if (start == 0) return null;
+        end = start - 1;
+    }
+}
+
 fn shorthand(ed: *Editor, op: Key, k: Key, n: usize) !void {
     ed.op = op;
     try ed.applyMotion((try ed.motion(k, n, true)).?);
@@ -949,6 +1131,14 @@ fn scroll(ed: *Editor, lines: usize, down: bool) void {
 }
 
 fn insertKey(ed: *Editor, k: Key) !void {
+    const was_indent = ed.only_indent;
+    ed.only_indent = false;
+    if (was_indent and (k == input.esc or k == ctrl('c'))) {
+        // Nothing was typed on the new line: don't leave trailing blanks.
+        const start = ed.lineStart(ed.cursor);
+        try ed.replace(start, ed.cursor - start, "");
+        ed.cursor = start;
+    }
     switch (k) {
         input.esc, ctrl('c') => {
             if (ed.cursor > ed.lineStart(ed.cursor)) ed.cursor = ed.prev(ed.cursor);
@@ -964,10 +1154,11 @@ fn insertKey(ed: *Editor, k: Key) !void {
             ed.group_open = false;
             if ((try ed.motion(k, 1, false)).?.pos) |pos| ed.cursor = pos;
         },
-        input.enter, '\n' => try ed.insertBytes("\n"),
+        input.enter, '\n' => try ed.breakLine(was_indent),
         '\t' => try ed.insertBytes("\t"),
         else => {
             if (k < 0x20 or k > 0x10ffff) return;
+            if (k == '}' or k == ')' or k == ']') try ed.alignCloser();
             var buf: [4]u8 = undefined;
             const len = std.unicode.utf8Encode(k, &buf) catch return;
             try ed.insertBytes(buf[0..len]);
@@ -1045,12 +1236,22 @@ fn execute(ed: *Editor, line: []const u8) !void {
 /// Type `keys` into `text`, then compare. '|' marks the cursor in `expected`.
 /// In `keys`, "\x1b" is escape and "\r" is enter.
 fn expectKeys(text: []const u8, keys: []const u8, expected: []const u8) !void {
+    return expectFileKeys("x.txt", text, keys, expected);
+}
+
+/// In `keys`, "\x01" and "\x02" are the start and end of a paste.
+fn expectFileKeys(path: []const u8, text: []const u8, keys: []const u8, expected: []const u8) !void {
     const gpa = std.testing.allocator;
     var ed: Editor = .init(gpa, std.testing.io);
     defer ed.deinit();
+    ed.path = try gpa.dupe(u8, path);
     try ed.text.appendSlice(gpa, text);
     var it = (try std.unicode.Utf8View.init(keys)).iterator();
-    while (it.nextCodepoint()) |cp| try ed.feed(cp);
+    while (it.nextCodepoint()) |cp| try ed.feed(switch (cp) {
+        1 => input.paste_start,
+        2 => input.paste_end,
+        else => cp,
+    });
 
     var actual: std.ArrayList(u8) = .empty;
     defer actual.deinit(gpa);
@@ -1131,6 +1332,53 @@ test "insert" {
     try expectKeys("  a", "Ab\x1bIc\x1b", "  |cab");
 }
 
+test "open line keeps the indentation" {
+    try expectKeys("\ta\nb", "ox\x1b", "\ta\n\t|x\nb");
+    try expectKeys("a\n    b", "jOx\x1b", "a\n    |x\n    b");
+    try expectKeys("  a", "$ox\x1b.", "  a\n  x\n  |x");
+    try expectKeys("  a", "o\x1b", "  a\n|");
+    try expectKeys("  a", "O\x1b", "|\n  a");
+    try expectKeys("  a", "o\rx\x1b", "  a\n\n  |x");
+    try expectKeys("  a", "ox\x1bu", "|  a");
+}
+
+test "enter keeps the indentation" {
+    try expectKeys("  a", "A\rb\x1b", "  a\n  |b");
+    try expectKeys("  a b", "$i\rx\x1b", "  a \n  |xb");
+    try expectKeys("  a b", "$hi\r\x1b", "  a\n | b");
+    try expectKeys("  a", "A\r\r\x1b", "  a\n\n|");
+    try expectKeys("  a", "0i\r\x1b", "\n|  a");
+    try expectKeys("  a {", "A\rb\x1b", "  a {\n  |b");
+    try expectKeys("  a", "A\rb\x1bu", "  |a");
+}
+
+test "indentation in Zig" {
+    const expect = struct {
+        fn expect(text: []const u8, keys: []const u8, expected: []const u8) !void {
+            return expectFileKeys("x.zig", text, keys, expected);
+        }
+    }.expect;
+    try expect("fn f() void {", "oa;\r}\x1b", "fn f() void {\n    a;\n|}");
+    try expect("fn f() void {", "o}\x1b", "fn f() void {\n|}");
+    try expect("\tif (a) { // why", "ob\x1b", "\tif (a) { // why\n\t\t|b");
+    try expect("a(\n\tb,\n);\nc(", "Gox\x1b", "a(\n\tb,\n);\nc(\n\t|x");
+    try expect("a = \"{\";", "ob\x1b", "a = \"{\";\n|b");
+    try expect("  f({})", "$i\r\x1b", "  f({}\n | )");
+    try expect("  a {}", "$i\r\x1bOb\x1b", "  a {\n      |b\n  }");
+    try expect("a {\n    b {\n        \"}\";", "Go}\r}\x1b", "a {\n    b {\n        \"}\";\n    }\n|}");
+    try expect("a {\n    b", "Go    \x7f\x7f\x7f\x7f}\x1b", "a {\n    b\n|}");
+    try expect("a", "o}\x1b", "a\n|}");
+}
+
+test "paste" {
+    try expectKeys("  a", "A\x01\r  b\r    c\x02d\x1b", "  a\n  b\n    c|d");
+    try expectKeys("ab", "\x01dd\r\nx\x02", "add\n|xb");
+    try expectKeys("ab", "\x01xy\x02u", "|ab");
+    try expectKeys("ab", "\x01x\x02.", "ax|xb");
+    try expectKeys("a foo", "/\x01foo\r\x02\r", "a |foo");
+    try expectFileKeys("x.zig", "a {", "A\x01\r}\x02\x1b", "a {\n|}");
+}
+
 test "undo, redo and repeat" {
     try expectKeys("abc", "xxu", "|bc");
     try expectKeys("abc", "xxuu", "|abc");
@@ -1190,18 +1438,21 @@ test "modified tracks undo" {
 test "random keys keep the cursor valid and undo restores the text" {
     const gpa = std.testing.allocator;
     const original = "foo bar.baz\n\n  é日本 x\n\tlast (line)";
-    const keys = "hjklwbeWBE0^$Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(";
+    const keys = "hjklwbeWBE0^$Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(){}[]";
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
-    var codepoints: [keys.len]Key = undefined;
-    var total: usize = 0;
+    var codepoints: [keys.len + 2]Key = undefined;
+    codepoints[0..2].* = .{ input.paste_start, input.paste_end };
+    var total: usize = 2;
     var it = (try std.unicode.Utf8View.init(keys)).iterator();
     while (it.nextCodepoint()) |cp| : (total += 1) codepoints[total] = cp;
 
-    for (0..300) |_| {
+    for (0..300) |round| {
         var ed: Editor = .init(gpa, std.testing.io);
         defer ed.deinit();
         try ed.text.appendSlice(gpa, original);
+        // Zig files have more automatic indentation, but also symbols.
+        if (round % 2 == 0) ed.path = try gpa.dupe(u8, "x.zon");
         for (0..150) |_| {
             if (ed.text.items.len > 20_000) break; // counted puts grow fast
             // Numbers under 100 keep repeat counts affordable.
@@ -1214,6 +1465,7 @@ test "random keys keep the cursor valid and undo restores the text" {
             if (ed.mode == .normal and ed.cursor == ed.lineEnd(ed.cursor))
                 try std.testing.expectEqual(ed.lineStart(ed.cursor), ed.cursor);
         }
+        if (ed.pasting) try ed.feed(input.paste_end);
         try ed.feed(input.esc);
         try ed.feed(input.esc);
         while (ed.undo_stack.items.len > 0) try ed.feed('u');

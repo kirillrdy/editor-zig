@@ -243,6 +243,15 @@ fn pickSymbol(ed: *Editor) !void {
     ed.mode = .picker;
 }
 
+/// <Space>d: pick one of the errors and warnings in the text.
+fn pickProblem(ed: *Editor) !void {
+    const items = if (ed.diagnostics) |d| d.items else &.{};
+    if (items.len == 0) return ed.say("No diagnostics found", .{});
+    const is_zig = syntax.isZig(ed.path orelse "");
+    ed.picker = try .initProblems(ed.gpa, ed.io, ed.text.items, is_zig, items);
+    ed.mode = .picker;
+}
+
 fn pickerKey(ed: *Editor, k: Key) !void {
     const picker = &ed.picker.?;
     const result = try picker.feed(k);
@@ -264,6 +273,10 @@ fn pickerKey(ed: *Editor, k: Key) !void {
         .symbols => |s| {
             try ed.pushJump();
             ed.placeCursor(s.offsets[item]);
+        },
+        .problems => |s| {
+            try ed.pushJump();
+            ed.placeCursor(s.list[item].offset);
         },
     }
 }
@@ -1032,6 +1045,7 @@ fn normalKey(ed: *Editor, k: Key) !void {
             ed.clearPending();
             if (k == 'f') return ed.pickFile();
             if (k == 's') return ed.pickSymbol();
+            if (k == 'd') return ed.pickProblem();
             // Not a mapping: space moves right, then the key acts by itself.
             try ed.applyMotion((try ed.motion(' ', n, given)).?);
             ed.goal_col = ed.column(ed.cursor);

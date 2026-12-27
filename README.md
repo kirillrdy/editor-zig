@@ -17,6 +17,7 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 | Search | `/text`, `n`, `N` (plain text, not regex) |
 | Files | `Space f` fuzzy-finds files tracked by git |
 | Symbols | `Space s` fuzzy-finds declarations in the current Zig file |
+| Errors | `Space d` fuzzy-finds errors and warnings in the current file |
 | Completion | Opens by itself; `Up`/`Down` choose, `Tab` or `Enter` accepts, `Ctrl-E` closes, `Ctrl-N` opens |
 | Jump | `gd` to the definition, `gr` lists references, `Ctrl-O` back, `Ctrl-I` forward again |
 | Commands | `:w [file]`, `:q`, `:wq`, `:x`, `:N` (go to line), `!` to force |
@@ -58,3 +59,6 @@ from 120 columns). `Esc` switches to normal mode (`j k gg G`, `i`), and a second
 Zig's own parser instead of a language server. Start with `:function:` to see
 only functions; the other kinds are `constant`, `variable`, `field`,
 `enummember` and `method` (tests).
+
+`Space d` lists errors and warnings, like `diagnostics`, the most severe first.
+Start with `:error:` or `:warning:` to see only those.

@@ -1,12 +1,14 @@
 //! Fuzzy finder, modelled on Telescope with its default settings. Finds files
-//! tracked by git (git_files), symbols in the text (lsp_document_symbols), or
-//! places that a language server found (lsp_references, lsp_definitions).
+//! tracked by git (git_files), symbols in the text (lsp_document_symbols),
+//! errors in the text (diagnostics), or places that a language server found
+//! (lsp_references, lsp_definitions).
 const Picker = @This();
 
 const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
 const Allocator = mem.Allocator;
+const Diagnostics = @import("Diagnostics.zig");
 const fzy = @import("fzy.zig");
 const input = @import("input.zig");
 const Key = input.Key;
@@ -23,8 +25,8 @@ io: Io,
 source: Source,
 /// Backing memory of `items`.
 listing: []u8,
-/// What the query is matched against: file names, "name Kind" for symbols, or
-/// "file:line:column: text" for locations.
+/// What the query is matched against: file names, "name Kind" for symbols,
+/// messages for problems, or "file:line:column: text" for locations.
 items: std.ArrayList([]const u8) = .empty,
 
 query: std.ArrayList(u8) = .empty,
@@ -56,15 +58,30 @@ pub const Source = union(enum) {
         /// Position in `text` of each item.
         offsets: []usize,
     },
+    problems: struct {
+        /// Like for symbols.
+        text: []const u8,
+        is_zig: bool,
+        list: []Problem,
+    },
     locations: Locations,
 
     fn deinit(source: Source, gpa: Allocator) void {
         switch (source) {
             .files => |root| gpa.free(root),
             .symbols => |s| gpa.free(s.offsets),
+            .problems => |s| gpa.free(s.list),
             .locations => |l| l.arena.deinit(),
         }
     }
+};
+
+pub const Problem = struct {
+    offset: usize,
+    severity: Diagnostics.Severity,
+    /// Counting from 0, in bytes.
+    line: usize,
+    column: usize,
 };
 
 pub const Location = struct {
@@ -129,6 +146,42 @@ pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
     return initListing(gpa, io, .{ .symbols = .{ .text = text, .offsets = offsets } }, owned);
 }
 
+/// Lists errors and warnings in `text`, which must stay unchanged while the
+/// picker exists. `found` must be in order of position.
+pub fn initProblems(gpa: Allocator, io: Io, text: []const u8, is_zig: bool, found: []const Diagnostics.Item) !Picker {
+    const sorted = try gpa.dupe(Diagnostics.Item, found);
+    defer gpa.free(sorted);
+    mem.sort(Diagnostics.Item, sorted, {}, moreSevere);
+
+    const list = try gpa.alloc(Problem, sorted.len);
+    errdefer gpa.free(list);
+    var listing: std.ArrayList(u8) = .empty;
+    defer listing.deinit(gpa);
+    for (sorted, list) |item, *problem| {
+        const before = text[0..item.start];
+        problem.* = .{
+            .offset = item.start,
+            .severity = item.severity,
+            .line = mem.countScalar(u8, before, '\n'),
+            .column = before.len - if (mem.findScalarLast(u8, before, '\n')) |i| i + 1 else 0,
+        };
+        const start = listing.items.len;
+        const message = mem.trim(u8, item.message, " \t\r\n");
+        // Empty items would be skipped.
+        try listing.appendSlice(gpa, if (message.len > 0) message else "(no message)");
+        mem.replaceScalar(u8, listing.items[start..], '\n', ' ');
+        mem.replaceScalar(u8, listing.items[start..], 0, ' ');
+        try listing.append(gpa, 0);
+    }
+    const owned = try listing.toOwnedSlice(gpa);
+    errdefer gpa.free(owned);
+    return initListing(gpa, io, .{ .problems = .{ .text = text, .is_zig = is_zig, .list = list } }, owned);
+}
+
+fn moreSevere(_: void, a: Diagnostics.Item, b: Diagnostics.Item) bool {
+    return @backingInt(a.severity) < @backingInt(b.severity);
+}
+
 /// `labels` has one item for each location. Takes over `locations` if it
 /// succeeds.
 pub fn initLocations(gpa: Allocator, io: Io, locations: Locations, labels: []const []const u8) !Picker {
@@ -190,10 +243,11 @@ pub fn selectedItem(p: *const Picker) ?usize {
 
 const Query = struct { kind: []const u8 = "", pattern: []const u8 };
 
-/// When finding symbols, ":function: abc" limits "abc" to functions.
+/// ":function: abc" limits "abc" to functions when finding symbols, and
+/// ":error: abc" to errors when finding problems.
 fn splitQuery(p: *const Picker) Query {
     const query = p.query.items;
-    if (p.source == .symbols and query.len > 2 and query[0] == ':') {
+    if ((p.source == .symbols or p.source == .problems) and query.len > 2 and query[0] == ':') {
         if (mem.findAnyPos(u8, query, 2, ": ")) |end|
             return .{ .kind = query[1..end], .pattern = mem.trimStart(u8, query[end + 1 ..], " ") };
     }
@@ -205,6 +259,15 @@ pub fn splitSymbol(item: []const u8) struct { []const u8, []const u8 } {
     return mem.cutScalarLast(u8, item, ' ').?;
 }
 
+/// What the kind in the query is compared with.
+fn itemKind(p: *const Picker, index: usize) []const u8 {
+    return switch (p.source) {
+        .symbols => splitSymbol(p.items.items[index])[1],
+        .problems => |s| @tagName(s.list[index].severity),
+        .files, .locations => "",
+    };
+}
+
 /// Match and rank all items against the query.
 fn update(p: *Picker) !void {
     p.matches.clearRetainingCapacity();
@@ -213,7 +276,7 @@ fn update(p: *Picker) !void {
     const query = p.splitQuery();
     for (p.items.items, 0..) |item, i| {
         if (query.kind.len > 0 and
-            std.ascii.findIgnoreCase(splitSymbol(item)[1], query.kind) == null) continue;
+            std.ascii.findIgnoreCase(p.itemKind(i), query.kind) == null) continue;
         if (!fzy.hasMatch(query.pattern, item)) continue;
         const score = try fzy.score(p.gpa, &p.scratch, query.pattern, item, null);
         try p.matches.append(p.gpa, .{ .item = i, .score = score });
@@ -324,6 +387,12 @@ pub fn preview(p: *Picker) !Preview {
             result.line = line;
             if (changed) p.preview_top = line -| p.preview_height / 2;
         },
+        .problems => |s| {
+            result.text = s.text;
+            result.line = s.list[i].line;
+            result.is_zig = s.is_zig;
+            if (changed) p.preview_top = s.list[i].line -| p.preview_height / 2;
+        },
         .locations => |l| {
             const location = l.list[i];
             result.text = if (mem.eql(u8, location.path, l.current_path)) l.current_text else text: {
@@ -401,6 +470,28 @@ test "locations" {
     try std.testing.expect(mem.startsWith(u8, (try p.preview()).text, "Cannot preview"));
     for (":x") |k| _ = try p.feed(k); // not a filter for kinds
     try expectSelected("b:8:3:   x", &p);
+}
+
+test "problems" {
+    const text = "one\ntwo three\n";
+    var p: Picker = try .initProblems(std.testing.allocator, std.testing.io, text, false, &.{
+        .{ .start = 0, .end = 3, .severity = .warning, .message = "unused" },
+        .{ .start = 4, .end = 4, .severity = .hint, .message = "\n" },
+        .{ .start = 8, .end = 9, .severity = .@"error", .message = "bad\nthing\x00" },
+        .{ .start = 14, .end = 14, .severity = .@"error", .message = "end" },
+    });
+    defer p.deinit();
+    // The most severe come first, then in order of position.
+    try std.testing.expectEqual(4, p.matches.items.len);
+    try expectSelected("bad thing ", &p);
+    try std.testing.expectEqual(1, p.source.problems.list[0].line);
+    try std.testing.expectEqual(4, p.source.problems.list[0].column);
+    try std.testing.expectEqual(2, p.source.problems.list[1].line);
+    try std.testing.expectEqualStrings("(no message)", p.items.items[3]);
+    try std.testing.expectEqual(1, (try p.preview()).line);
+    for (":warn: ") |k| _ = try p.feed(k);
+    try std.testing.expectEqual(1, p.matches.items.len);
+    try expectSelected("unused", &p);
 }
 
 test "symbols" {

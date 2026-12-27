@@ -309,7 +309,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
             try out.appendNTimes(gpa, ' ', inner);
             continue;
         }
-        const item = p.items.items[p.matches.items[index].item];
+        const item = p.matches.items[index].item;
         const is_selected = index == p.selected;
         if (is_selected) try out.appendSlice(gpa, "\x1b[7m");
         try drawPadded(out, gpa, if (is_selected) "> " else "  ", @min(inner, 2));
@@ -320,6 +320,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     try drawBox(out, gpa, prompt, switch (p.source) {
         .files => "Git Files",
         .symbols => "LSP Document Symbols",
+        .problems => "Document Diagnostics",
         .locations => |l| l.title,
     });
     var line: std.ArrayList(u8) = .empty;
@@ -448,10 +449,30 @@ fn drawPadded(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, width: 
 }
 
 /// Draw one line of the results, with the matched characters highlighted.
-fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, item: []const u8, is_selected: bool, width: usize) !void {
+fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, is_selected: bool, width: usize) !void {
+    const item = p.items.items[index];
     var buf: [256]usize = undefined;
     const positions = try p.positions(item, &buf);
-    if (p.source != .symbols) return drawMatch(out, gpa, item, positions, width);
+    switch (p.source) {
+        .files, .locations => return drawMatch(out, gpa, item, positions, width),
+        .problems => |s| {
+            // The sign and position, then the message.
+            const problem = s.list[index];
+            var place: [64]u8 = undefined;
+            const text = try std.fmt.bufPrint(&place, "{c} {d: >4}:{d: >2}", .{
+                problem.severity.sign(), problem.line + 1, problem.column + 1,
+            });
+            const place_width = @min(@max(text.len, 10), width);
+            // A color would end the inverse video of the selected line.
+            if (!is_selected) try out.appendSlice(gpa, problem.severity.code());
+            try drawPadded(out, gpa, text, place_width);
+            if (!is_selected) try out.appendSlice(gpa, "\x1b[m");
+            if (place_width == width) return;
+            try out.appendSlice(gpa, "▏");
+            return drawMatch(out, gpa, item, positions, width - place_width - 1);
+        },
+        .symbols => {},
+    }
 
     // Two columns: the name and, in lower case, the kind.
     const name, const kind = Picker.splitSymbol(item);
@@ -584,6 +605,39 @@ test "diagnostics are shown" {
         };
         try ed.feed('j');
     }
+}
+
+test "problems are listed" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    for (" d") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("No diagnostics found", ed.message.items);
+    try ed.text.appendSlice(gpa, "ab cd\nef");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    const items = try arena.allocator().dupe(Diagnostics.Item, &.{
+        .{ .start = 3, .end = 5, .severity = .warning, .message = "odd" },
+        .{ .start = 7, .end = 8, .severity = .@"error", .message = "bad" },
+    });
+    ed.setDiagnostics(.init(arena, items));
+    for (" d") |k| try ed.feed(k);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for (1..12) |rows| for (1..150) |cols| {
+        out.clearRetainingCapacity();
+        try render(&ed, &out, gpa, rows, cols);
+    };
+    try std.testing.expect(mem.find(u8, out.items, "\x1b[7m> E    2: 2 ▏bad") != null);
+    const yellow = comptime Diagnostics.Severity.code(.warning);
+    try std.testing.expect(mem.find(u8, out.items, "  " ++ yellow ++ "W    1: 4 \x1b[m▏odd") != null);
+
+    // The server may send news while the picker is open.
+    ed.setDiagnostics(.init(.init(gpa), &.{}));
+    try ed.feed('\r');
+    try std.testing.expectEqual(7, ed.cursor);
+    try ed.feed(0x0f); // Ctrl-O
+    try std.testing.expectEqual(0, ed.cursor);
 }
 
 test drawText {

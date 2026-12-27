@@ -107,7 +107,7 @@ recording_id: usize = 0,
 repeatable: bool = true,
 replaying: bool = false,
 
-pub const Lookup = enum { definition, references };
+pub const Lookup = enum { definition, references, implementation };
 
 pub const Mode = enum { normal, insert, command, picker };
 
@@ -1055,9 +1055,13 @@ fn normalKey(ed: *Editor, k: Key) !void {
             }
             return ed.normalKey(k);
         },
-        'g' => if ((k == 'd' or k == 'r') and ed.op == 0) {
+        'g' => if ((k == 'd' or k == 'r' or k == 'i') and ed.op == 0) {
             ed.clearPending();
-            ed.lookup_wanted = if (k == 'd') .definition else .references;
+            ed.lookup_wanted = switch (k) {
+                'd' => .definition,
+                'r' => .references,
+                else => .implementation,
+            };
             return;
         } else {
             if (k == 'g' and ed.op == 0) try ed.pushJump();

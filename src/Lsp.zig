@@ -1,6 +1,7 @@
 //! Language server client: runs the server for the current file, asks it for
-//! completions, definitions and references, and passes on the errors it finds.
-//! Never blocks: main.zig polls the pipes, and calls `receive` and `update`.
+//! completions, definitions, references and implementations, and passes on the
+//! errors it finds. Never blocks: main.zig polls the pipes, and calls `receive`
+//! and `update`.
 const Lsp = @This();
 
 const std = @import("std");
@@ -27,6 +28,8 @@ child: std.process.Child = undefined,
 ready: bool = false,
 /// Whether characters within a line count in bytes, or in UTF-16 units.
 utf8: bool = false,
+/// Whether the server can look up implementations. Many cannot, zls for one.
+implementations: bool = false,
 /// Characters that ask for completions without waiting for a word.
 triggers: std.ArrayList(u8) = .empty,
 incoming: std.ArrayList(u8) = .empty,
@@ -156,11 +159,16 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         ed.completion_wanted = false;
         lsp.completion_request = try lsp.ask(ed, "textDocument/completion", null);
     }
+    if (ed.lookup_wanted == .implementation and !lsp.implementations) {
+        ed.lookup_wanted = null;
+        try ed.say("{s} cannot find implementations", .{servers[lsp.server.?].argv[0]});
+    }
     if (ed.lookup_wanted) |lookup| {
         // Stays wanted until the answer; any key takes it back.
         if (lsp.lookup_request == null) lsp.lookup_request = switch (lookup) {
             .definition => try lsp.ask(ed, "textDocument/definition", null),
             .references => try lsp.ask(ed, "textDocument/references", .{ .includeDeclaration = true }),
+            .implementation => try lsp.ask(ed, "textDocument/implementation", null),
         };
     } else lsp.lookup_request = null;
 }
@@ -535,6 +543,7 @@ fn finishLookup(
     const title = switch (lookup) {
         .definition => "LSP Definitions",
         .references => "LSP References",
+        .implementation => "LSP Implementations",
     };
     const doc = lsp.document orelse return false;
     const current_path = try uriPath(a, doc.uri) orelse return false;
@@ -619,6 +628,12 @@ fn initialized(lsp: *Lsp, result: Value) !void {
     const capabilities = get(result, "capabilities") orelse .null;
     const encoding = string(capabilities, "positionEncoding") orelse "utf-16";
     lsp.utf8 = mem.eql(u8, encoding, "utf-8");
+    // Either a boolean or options.
+    lsp.implementations = switch (get(capabilities, "implementationProvider") orelse .null) {
+        .bool => |b| b,
+        .object => true,
+        else => false,
+    };
     const provider = get(capabilities, "completionProvider") orelse .null;
     lsp.triggers.clearRetainingCapacity();
     for (array(get(provider, "triggerCharacters"))) |trigger| {
@@ -987,6 +1002,40 @@ test "diagnostics" {
     try std.testing.expectEqual(2, ed.diagnostics.?.items.len);
     try ed.feed(0x1b);
     try std.testing.expectEqual(0, ed.diagnostics.?.items.len);
+}
+
+test "implementations need support" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    var lsp: Lsp = .init(gpa, std.testing.io);
+    defer lsp.deinit();
+    lsp.document = .{
+        .path = try gpa.dupe(u8, ""),
+        .uri = try fileUri(gpa, "/a"),
+        .language = for (languages) |l| {
+            if (mem.eql(u8, l.id, "go")) break l;
+        } else unreachable,
+        .opened = true,
+        .synced = ed.edit_count,
+    };
+    lsp.server = 2;
+    defer lsp.server = null; // there is no process to stop
+    try lsp.handle(&ed,
+        \\{"id":0,"result":{"capabilities":{"implementationProvider":false}}}
+    );
+    for ("gi") |k| try ed.feed(k);
+    try lsp.follow(&ed);
+    try std.testing.expectEqualStrings("gopls cannot find implementations", ed.message.items);
+    try std.testing.expectEqual(null, ed.lookup_wanted);
+
+    try lsp.handle(&ed,
+        \\{"id":0,"result":{"capabilities":{"implementationProvider":{}}}}
+    );
+    for ("gi") |k| try ed.feed(k);
+    try lsp.follow(&ed);
+    try std.testing.expect(mem.find(u8, lsp.outgoing.items, "textDocument/implementation") != null);
+    try std.testing.expect(lsp.lookup_request != null);
 }
 
 test "odd messages are safe" {

@@ -26,42 +26,30 @@ pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const io = init.io;
 
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const use_gui = args.len > 1 and std.mem.eql(u8, args[1], "--gui");
-    const files = args[if (use_gui) 2 else 1..];
-    if (files.len > 1) {
+    var args = init.minimal.args.iterate();
+    _ = args.skip();
+    var use_gui = false;
+    var file = args.next();
+    if (file) |arg| if (std.mem.eql(u8, arg, "--gui")) {
+        use_gui = true;
+        file = args.next();
+    };
+    if (args.skip()) {
         std.debug.print("usage: editor [--gui] [file]\n", .{});
         return 2;
     }
 
     var ed: Editor = .init(gpa, io);
     defer ed.deinit();
-    if (files.len == 1) ed.open(files[0]) catch |err| {
-        std.debug.print("editor: cannot open {s}: {t}\n", .{ files[0], err });
-        return 1;
-    };
+    if (file) |path| try ed.open(path);
 
     if (use_gui) {
-        if (!has_gui) {
-            std.debug.print("editor: --gui only works on Linux\n", .{});
-            return 1;
-        }
-        Gui.run(init, &ed) catch |err| {
-            std.debug.print("editor: {s}\n", .{switch (err) {
-                error.NoWaylandDisplay => "cannot connect to a Wayland compositor",
-                error.FontNotFound => "cannot find a font of fixed width",
-                error.WaylandDisconnected => "the compositor closed the connection",
-                else => @errorName(err),
-            }});
-            return 1;
-        };
+        if (!has_gui) return error.GuiLinuxOnly;
+        try Gui.run(init, &ed);
         return 0;
     }
 
-    enterRawMode() catch |err| {
-        std.debug.print("editor: cannot set up the terminal: {t}\n", .{err});
-        return 1;
-    };
+    try enterRawMode();
     defer restoreTerminal();
 
     var lsp: Lsp = .init(gpa, io);

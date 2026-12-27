@@ -30,6 +30,9 @@ ready: bool = false,
 utf8: bool = false,
 /// Whether the server can look up implementations. Many cannot, zls for one.
 implementations: bool = false,
+/// Whether the server wants to know about saves. Others may quit if told, like
+/// nil.
+saves: bool = false,
 /// Characters that ask for completions without waiting for a word.
 triggers: std.ArrayList(u8) = .empty,
 incoming: std.ArrayList(u8) = .empty,
@@ -153,7 +156,7 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
     if (ed.mode != .insert) try lsp.syncText(ed);
     if (doc.saved != ed.save_count) {
         doc.saved = ed.save_count;
-        try lsp.notify("textDocument/didSave", .{ .textDocument = .{ .uri = doc.uri } });
+        if (lsp.saves) try lsp.notify("textDocument/didSave", .{ .textDocument = .{ .uri = doc.uri } });
     }
     if (ed.completion_wanted) {
         ed.completion_wanted = false;
@@ -634,6 +637,7 @@ fn initialized(lsp: *Lsp, result: Value) !void {
         .object => true,
         else => false,
     };
+    lsp.saves = wantsSaves(capabilities);
     const provider = get(capabilities, "completionProvider") orelse .null;
     lsp.triggers.clearRetainingCapacity();
     for (array(get(provider, "triggerCharacters"))) |trigger| {
@@ -643,6 +647,18 @@ fn initialized(lsp: *Lsp, result: Value) !void {
     }
     try lsp.notify("initialized", struct {}{});
     lsp.ready = true;
+}
+
+fn wantsSaves(capabilities: Value) bool {
+    const sync = get(capabilities, "textDocumentSync") orelse return false;
+    // Just a number is the old way to ask for everything, except for 0.
+    if (sync == .integer) return sync.integer != 0;
+    // Either a boolean or options.
+    return switch (get(sync, "save") orelse .null) {
+        .bool => |b| b,
+        .object => true,
+        else => false,
+    };
 }
 
 /// The completions refer to `arena`, which the result takes over.
@@ -827,6 +843,23 @@ test nextMessage {
     try std.testing.expectEqual(null, try nextMessage(bytes_in[first.len..]));
     try std.testing.expectEqual(null, try nextMessage("Content-Le"));
     try std.testing.expectError(error.InvalidHeader, nextMessage("hello\r\n\r\n"));
+}
+
+test wantsSaves {
+    const gpa = std.testing.allocator;
+    for ([_]struct { []const u8, bool }{
+        .{ "{}", false },
+        .{ "{\"textDocumentSync\":{\"change\":2,\"openClose\":true}}", false },
+        .{ "{\"textDocumentSync\":{\"save\":false}}", false },
+        .{ "{\"textDocumentSync\":{\"save\":true}}", true },
+        .{ "{\"textDocumentSync\":{\"save\":{\"includeText\":false}}}", true },
+        .{ "{\"textDocumentSync\":0}", false },
+        .{ "{\"textDocumentSync\":1}", true },
+    }) |case| {
+        const parsed = try std.json.parseFromSlice(Value, gpa, case[0], .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case[1], wantsSaves(parsed.value));
+    }
 }
 
 test "units" {

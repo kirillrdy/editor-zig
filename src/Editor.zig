@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const mem = std.mem;
 const display = @import("display.zig");
 const input = @import("input.zig");
+const Completion = @import("Completion.zig");
 const Picker = @import("Picker.zig");
 const syntax = @import("syntax.zig");
 const Key = input.Key;
@@ -45,6 +46,18 @@ quit: bool = false,
 top: usize = 0,
 left: usize = 0,
 height: usize = 22,
+
+/// Goes up with every change to the text, so that others can tell.
+edit_count: usize = 0,
+
+/// The completion menu, if open. Only in insert mode.
+completion: ?Completion = null,
+/// Tells Lsp.zig to ask for completions at the cursor.
+completion_wanted: bool = false,
+/// Start of the word that completions were asked for, until they arrive.
+completion_word: ?usize = null,
+/// Characters that open the menu; set by Lsp.zig.
+completion_triggers: []const u8 = "",
 
 /// Command line: `prompt` is ':' or '/'.
 prompt: u8 = ':',
@@ -120,6 +133,7 @@ pub fn deinit(ed: *Editor) void {
     ed.last_change.deinit(gpa);
     if (ed.path) |p| gpa.free(p);
     if (ed.picker) |*p| p.deinit();
+    ed.closeCompletion();
 }
 
 fn clearGroups(stack: *std.ArrayList(Group), gpa: Allocator) void {
@@ -127,7 +141,7 @@ fn clearGroups(stack: *std.ArrayList(Group), gpa: Allocator) void {
     stack.clearRetainingCapacity();
 }
 
-fn say(ed: *Editor, comptime fmt: []const u8, args: anytype) !void {
+pub fn say(ed: *Editor, comptime fmt: []const u8, args: anytype) !void {
     ed.message.clearRetainingCapacity();
     try ed.message.print(ed.gpa, fmt, args);
 }
@@ -147,6 +161,8 @@ pub fn open(ed: *Editor, path: []const u8) !void {
     ed.text.deinit(gpa);
     ed.text = if (bytes) |b| .fromOwnedSlice(b) else .empty;
     const len = ed.text.items.len;
+    ed.edit_count += 1;
+    ed.closeCompletion();
     ed.loaded_empty = len == 0;
     ed.final_newline = len == 0 or ed.text.items[len - 1] == '\n';
     if (len > 0 and ed.final_newline) ed.text.shrinkRetainingCapacity(len - 1);
@@ -329,6 +345,7 @@ pub fn modified(ed: *const Editor) bool {
 /// `text`.
 fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
     if (len == 0 and bytes.len == 0) return;
+    ed.edit_count += 1;
     const gpa = ed.gpa;
     clearGroups(&ed.redo_stack, gpa);
     if (!ed.group_open) {
@@ -356,6 +373,7 @@ fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
 fn undo(ed: *Editor) !void {
     try ed.redo_stack.ensureUnusedCapacity(ed.gpa, 1);
     const group = ed.undo_stack.pop() orelse return ed.say("Already at oldest change", .{});
+    ed.edit_count += 1;
     var i = group.edits.items.len;
     while (i > 0) {
         i -= 1;
@@ -369,6 +387,7 @@ fn undo(ed: *Editor) !void {
 fn redo(ed: *Editor) !void {
     try ed.undo_stack.ensureUnusedCapacity(ed.gpa, 1);
     const group = ed.redo_stack.pop() orelse return ed.say("Already at newest change", .{});
+    ed.edit_count += 1;
     for (group.edits.items) |e|
         try ed.text.replaceRange(ed.gpa, e.pos, e.removed.len, e.inserted.items);
     ed.cursor = @min(group.edits.items[0].pos, ed.text.items.len);
@@ -780,6 +799,7 @@ pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
         try ed.finishPaste();
     } else if (k == input.paste_start) {
         ed.pasting = true;
+        ed.closeCompletion();
         ed.paste.clearRetainingCapacity();
     } else switch (ed.mode) {
         .normal => try ed.normalKey(k),
@@ -1130,7 +1150,115 @@ fn scroll(ed: *Editor, lines: usize, down: bool) void {
     ed.clampCursor();
 }
 
+// ---------------------------------------------------------------- completion
+
+fn closeCompletion(ed: *Editor) void {
+    if (ed.completion) |*c| c.deinit();
+    ed.completion = null;
+    ed.completion_wanted = false;
+    ed.completion_word = null;
+}
+
+fn isWordChar(c: u8) bool {
+    return c == '_' or c >= 0x80 or std.ascii.isAlphanumeric(c);
+}
+
+/// Start of the word that ends at `pos`, or `pos` if there is none.
+pub fn wordStart(ed: *const Editor, pos: usize) usize {
+    var i = pos;
+    while (i > 0 and isWordChar(ed.text.items[i - 1])) i -= 1;
+    return i;
+}
+
+/// Offer completions, unless what they were asked for is history. Takes
+/// ownership.
+pub fn showCompletion(ed: *Editor, completion: Completion) !void {
+    var c = completion;
+    if (ed.mode != .insert or ed.completion_word != ed.wordStart(ed.cursor)) return c.deinit();
+    ed.closeCompletion();
+    errdefer c.deinit();
+    try c.filter(ed.text.items, ed.cursor);
+    if (c.matches.items.len > 0) ed.completion = c else c.deinit();
+}
+
+/// Keys that control the menu. Returns whether `k` was one of them.
+fn completionKey(ed: *Editor, k: Key) !bool {
+    if (ed.completion) |*c| switch (k) {
+        input.down, ctrl('n') => c.move(true),
+        input.up, ctrl('p') => c.move(false),
+        ctrl('e') => ed.closeCompletion(),
+        input.enter, ctrl('y') => {
+            try ed.acceptCompletion();
+            return true;
+        },
+        else => return false,
+    } else switch (k) {
+        ctrl('n'), ctrl('p') => ed.wantCompletion(),
+        else => return false,
+    }
+    // Repeating the change does not need these.
+    if (!ed.replaying) _ = ed.recording.pop();
+    return true;
+}
+
+fn wantCompletion(ed: *Editor) void {
+    ed.completion_word = ed.wordStart(ed.cursor);
+    ed.completion_wanted = true;
+}
+
+fn acceptCompletion(ed: *Editor) !void {
+    const item = ed.completion.?.selectedItem();
+    const typed = ed.text.items[item.start..ed.cursor];
+    const after = ed.text.items[ed.cursor..][0..item.after];
+
+    // There is no menu when the change is repeated, so record keys that do
+    // the same without one.
+    _ = ed.recording.pop();
+    for (typed) |byte| if (byte & 0xc0 != 0x80) try ed.recording.append(ed.gpa, input.backspace);
+    for (after) |byte| if (byte & 0xc0 != 0x80) try ed.recording.append(ed.gpa, input.delete);
+    try ed.recording.append(ed.gpa, input.paste_start);
+    var it: std.unicode.Utf8Iterator = .{ .bytes = item.insert, .i = 0 };
+    while (it.nextCodepoint()) |cp| try ed.recording.append(ed.gpa, cp);
+    try ed.recording.append(ed.gpa, input.paste_end);
+
+    try ed.replace(item.start, typed.len + after.len, item.insert);
+    ed.cursor = item.start + item.insert.len;
+    ed.only_indent = false;
+    ed.closeCompletion();
+}
+
+/// After a key in insert mode: narrow the menu down, close it, or ask for one.
+fn updateCompletion(ed: *Editor, k: Key) !void {
+    if (ed.mode != .insert or ed.replaying) return ed.closeCompletion();
+    const word = ed.wordStart(ed.cursor);
+    const typed = k >= 0x20 and k <= 0x10ffff and k != input.backspace;
+    const in_word = typed and word < ed.cursor;
+
+    const same_word = word < ed.cursor and (in_word or k == input.backspace);
+    if (!same_word) ed.closeCompletion();
+    if (ed.completion_word != null and ed.completion_word != word) ed.closeCompletion();
+    if (ed.completion) |*c| {
+        if (c.word_start == word) try c.filter(ed.text.items, ed.cursor);
+        if (c.word_start != word or c.matches.items.len == 0) ed.closeCompletion();
+    }
+
+    if (in_word) {
+        const missing = if (ed.completion) |c| c.incomplete else ed.completion_word == null;
+        // As in nvim-cmp with keyword_length = 2.
+        const long_enough = ed.next(word) < ed.cursor and !std.ascii.isDigit(ed.text.items[word]);
+        if (missing and long_enough) ed.wantCompletion();
+    } else if (typed and k < 0x80) {
+        if (mem.findScalar(u8, ed.completion_triggers, @intCast(k)) != null) ed.wantCompletion();
+    }
+}
+
 fn insertKey(ed: *Editor, k: Key) !void {
+    if (try ed.completionKey(k)) return;
+    try ed.typeKey(k);
+    try ed.updateCompletion(k);
+}
+
+fn typeKey(ed: *Editor, k: Key) !void {
     const was_indent = ed.only_indent;
     ed.only_indent = false;
     if (was_indent and (k == input.esc or k == ctrl('c'))) {
@@ -1379,6 +1507,67 @@ test "paste" {
     try expectFileKeys("x.zig", "a {", "A\x01\r}\x02\x1b", "a {\n|}");
 }
 
+test "completion menu" {
+    const gpa = std.testing.allocator;
+    const labels: []const []const u8 = &.{ "print", "panic", "parse" };
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    ed.completion_triggers = ".";
+
+    try ed.feed('i');
+    try ed.feed('p');
+    try std.testing.expect(!ed.completion_wanted);
+    try ed.feed('a');
+    try std.testing.expect(ed.completion_wanted);
+    try ed.showCompletion(try .initTest(labels, 0));
+    try std.testing.expectEqual(2, ed.completion.?.matches.items.len);
+    try ed.feed(input.down);
+    try ed.feed(input.enter);
+    try std.testing.expectEqualStrings("parse", ed.text.items);
+    try std.testing.expect(ed.completion == null);
+
+    // A trigger character opens it at once, and narrowing works.
+    try ed.feed('.');
+    try std.testing.expect(ed.completion_wanted);
+    try ed.showCompletion(try .initTest(labels, 6));
+    try std.testing.expectEqual(3, ed.completion.?.matches.items.len);
+    for ("pr") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("print", ed.completion.?.selectedItem().label);
+    try ed.feed(ctrl('y'));
+    try std.testing.expectEqualStrings("parse.print", ed.text.items);
+
+    // Repeating and undoing treat it as typed text.
+    try ed.feed(input.esc);
+    try ed.feed('o');
+    try ed.feed(input.esc);
+    try ed.feed('k');
+    for ("A;") |k| try ed.feed(k);
+    try ed.feed(input.esc);
+    try ed.feed('u');
+    try ed.feed('u');
+    try ed.feed('u');
+    try std.testing.expectEqualStrings("", ed.text.items);
+    for ("ipr") |k| try ed.feed(k);
+    try ed.showCompletion(try .initTest(labels, 0));
+    try ed.feed(input.enter);
+    for (" \x1b.") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("printprint  ", ed.text.items);
+
+    // Late and unwanted answers are dropped, and other keys close the menu.
+    try ed.showCompletion(try .initTest(labels, 0));
+    try std.testing.expect(ed.completion == null);
+    for ("opa") |k| try ed.feed(k);
+    try ed.feed(input.enter);
+    try ed.showCompletion(try .initTest(labels, 0));
+    try std.testing.expect(ed.completion == null);
+    try ed.feed(ctrl('n'));
+    try std.testing.expect(ed.completion_wanted);
+    try ed.showCompletion(try .initTest(labels, ed.cursor));
+    try std.testing.expect(ed.completion != null);
+    try ed.feed(input.esc);
+    try std.testing.expect(ed.completion == null);
+}
+
 test "undo, redo and repeat" {
     try expectKeys("abc", "xxu", "|bc");
     try expectKeys("abc", "xxuu", "|abc");
@@ -1460,6 +1649,11 @@ test "random keys keep the cursor valid and undo restores the text" {
             const k = codepoints[random.uintLessThan(usize, total)];
             if (ed.prefix == ' ' and k == 'f') continue; // would run git
             try ed.feed(k);
+            // Play the language server.
+            if (ed.completion_wanted) {
+                const labels: []const []const u8 = &.{ "foo", "é日本", "bar" };
+                try ed.showCompletion(try .initTest(labels, ed.wordStart(ed.cursor)));
+            }
             try std.testing.expect(ed.cursor <= ed.text.items.len);
             try std.testing.expect(std.unicode.utf8ValidateSlice(ed.text.items[0..ed.cursor]));
             if (ed.mode == .normal and ed.cursor == ed.lineEnd(ed.cursor))

@@ -17,6 +17,7 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 | Search | `/text`, `n`, `N` (plain text, not regex) |
 | Files | `Space f` fuzzy-finds files tracked by git |
 | Symbols | `Space s` fuzzy-finds declarations in the current Zig file |
+| Completion | Opens by itself; `Up`/`Down` choose, `Enter` accepts, `Ctrl-E` closes, `Ctrl-N` opens |
 | Commands | `:w [file]`, `:q`, `:wq`, `:x`, `:N` (go to line), `!` to force |
 
 Most commands take a count, e.g. `3dd` or `d2w`.
@@ -32,6 +33,9 @@ Line numbers are relative to the cursor; the cursor's own line shows its real nu
 - `src/Editor.zig`: text, undo, key handling, files. Independent of the terminal.
 - `src/Picker.zig`, `src/fzy.zig`: the file finder and its ranking.
 - `src/symbols.zig`: finds declarations in Zig source.
+- `src/Lsp.zig`: language server client (zls, nil, gopls, lua-language-server,
+  typescript-language-server).
+- `src/Completion.zig`: the completion menu.
 - `src/syntax.zig`: Zig syntax highlighting (kanagawa colors, needs a truecolor terminal).
 - `src/display.zig`: character widths and drawing.
 - `src/input.zig`: terminal bytes to keys.

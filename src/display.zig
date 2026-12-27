@@ -2,8 +2,10 @@
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const Completion = @import("Completion.zig");
 const Editor = @import("Editor.zig");
 const Picker = @import("Picker.zig");
+const fzy = @import("fzy.zig");
 const symbols = @import("symbols.zig");
 const syntax = @import("syntax.zig");
 
@@ -167,12 +169,25 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
             cur_row = height + 2;
             cur_col = width - scroll + 1;
         },
-        .insert => try drawText(out, gpa, "-- INSERT --", 0, cols),
+        .insert => {
+            // The details of a completion, which can be long, go here.
+            var hint: []const u8 = "-- INSERT --";
+            if (ed.completion) |c| {
+                const detail = c.selectedItem().detail;
+                if (detail.len > 0) hint = detail[0 .. mem.findScalar(u8, detail, '\n') orelse detail.len];
+            } else if (ed.message.items.len > 0) hint = ed.message.items;
+            try drawText(out, gpa, hint, 0, cols);
+        },
         .normal => try drawText(out, gpa, ed.message.items, 0, cols),
         .picker => {},
     }
     try out.appendSlice(gpa, "\x1b[K");
 
+    if (ed.completion) |*c| {
+        const word_col = gutter + ed.column(c.word_start) -| ed.left + 1;
+        const typed = text[c.word_start..ed.cursor];
+        try renderCompletion(c, out, gpa, typed, cur_row, word_col, height, cols);
+    }
     var bar = ed.mode == .insert;
     if (ed.picker) |*picker| {
         cur_row, cur_col = try renderPicker(picker, out, gpa, rows, cols);
@@ -270,6 +285,80 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     return .{ prompt.row + 1, prompt.col + 1 + used - left };
 }
 
+/// Draw the completion menu next to the cursor line `row`, with the labels
+/// lined up with the word at `col`. `height` is that of the text area.
+fn renderCompletion(
+    c: *Completion,
+    out: *std.ArrayList(u8),
+    gpa: Allocator,
+    typed: []const u8,
+    row: usize,
+    col: usize,
+    height: usize,
+    cols: usize,
+) !void {
+    const below = height - row;
+    const above = row - 1;
+    const wanted = @min(c.matches.items.len, 10) + 2;
+    const under = below >= wanted or below >= above;
+    const box_height = @min(wanted, if (under) below else above);
+    if (box_height < 3 or cols < 12) return;
+    const visible = box_height - 2;
+    if (c.selected < c.scroll) c.scroll = c.selected;
+    if (c.selected >= c.scroll + visible) c.scroll = c.selected - visible + 1;
+    const shown = c.matches.items[c.scroll..@min(c.scroll + visible, c.matches.items.len)];
+
+    var label_width: usize = 0;
+    var kind_width: usize = 0;
+    for (shown) |match| {
+        const item = c.items[match.item];
+        label_width = @max(label_width, @min(textWidth(item.label), 50));
+        kind_width = @max(kind_width, item.kind.len);
+    }
+    const inner = @min(label_width + 1 + kind_width, cols - 2);
+    const box: Box = .{
+        .row = if (under) row + 1 else row - box_height,
+        .col = @min(@max(col, 2) - 1, cols - inner - 1),
+        .height = box_height,
+        .width = inner + 2,
+    };
+    try drawBox(out, gpa, box, "");
+    for (0..visible) |i| {
+        try moveTo(out, gpa, box.row + 1 + i, box.col + 1);
+        if (i >= shown.len) {
+            try out.appendNTimes(gpa, ' ', inner);
+            continue;
+        }
+        const item = c.items[shown[i].item];
+        const is_selected = c.scroll + i == c.selected;
+        if (is_selected) try out.appendSlice(gpa, "\x1b[7m");
+        var buf: [64]usize = undefined;
+        const positions = buf[0..if (typed.len <= buf.len) typed.len else 0];
+        if (positions.len > 0) _ = try fzy.score(gpa, &c.scratch, typed, item.label, positions);
+        const width = @min(label_width, inner);
+        try drawMatch(out, gpa, item.label, positions, width);
+        if (width < inner) {
+            try out.append(gpa, ' ');
+            if (!is_selected) try out.appendSlice(gpa, kindStyle(item.kind).code());
+            try drawPadded(out, gpa, item.kind, inner - width - 1);
+        }
+        try out.appendSlice(gpa, "\x1b[m");
+    }
+}
+
+fn kindStyle(kind: []const u8) syntax.Style {
+    const styles: std.StaticStringMap(syntax.Style) = .initComptime(.{
+        .{ "Function", .function },  .{ "Method", .function },
+        .{ "Field", .member },       .{ "Property", .member },
+        .{ "Constant", .constant },  .{ "EnumMember", .constant },
+        .{ "Struct", .type },        .{ "Class", .type },
+        .{ "Enum", .type },          .{ "Interface", .type },
+        .{ "TypeParameter", .type }, .{ "Keyword", .keyword },
+        .{ "Module", .import },      .{ "Value", .number },
+    });
+    return styles.get(kind) orelse .none;
+}
+
 fn moveTo(out: *std.ArrayList(u8), gpa: Allocator, row: usize, col: usize) !void {
     try out.print(gpa, "\x1b[{d};{d}H", .{ row, col });
 }
@@ -335,7 +424,7 @@ fn drawBox(out: *std.ArrayList(u8), gpa: Allocator, box: Box, title: []const u8)
         for (0..inner) |_| try out.appendSlice(gpa, "─");
         try out.appendSlice(gpa, if (top) "╮" else "╯");
     }
-    if (inner < title.len + 2) return;
+    if (title.len == 0 or inner < title.len + 2) return;
     try moveTo(out, gpa, box.row, box.col + 1 + (inner - title.len - 2) / 2);
     try out.print(gpa, " {s} ", .{title});
 }
@@ -361,6 +450,28 @@ test "picker fits any window size" {
         out.clearRetainingCapacity();
         try render(&ed, &out, gpa, rows, cols);
     };
+}
+
+test "completion menu fits any window size" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(gpa, "a\na\na\na\na\na\na\na\na\na\na\na\n");
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    for (0..13) |line| {
+        try ed.feed('G');
+        for (0..line) |_| try ed.feed('k');
+        for ("A foo") |k| try ed.feed(k);
+        const start = ed.wordStart(ed.cursor);
+        try ed.showCompletion(try .initTest(&.{ "food", "foo日本", "fo\to", "foolish" }, start));
+        try std.testing.expect(ed.completion != null);
+        for (1..20) |rows| for ([_]usize{ 1, 2, 11, 12, 13, 20, 80 }) |cols| {
+            out.clearRetainingCapacity();
+            try render(&ed, &out, gpa, rows, cols);
+        };
+        try ed.feed('\x1b');
+    }
 }
 
 test drawText {

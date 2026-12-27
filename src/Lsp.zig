@@ -1,6 +1,6 @@
 //! Language server client: runs the server for the current file, and asks it
-//! for completions. Never blocks: main.zig polls the pipes, and calls
-//! `receive` and `update`.
+//! for completions and definitions. Never blocks: main.zig polls the pipes, and
+//! calls `receive` and `update`.
 const Lsp = @This();
 
 const std = @import("std");
@@ -32,7 +32,8 @@ outgoing: std.ArrayList(u8) = .empty,
 next_id: i64 = 1,
 
 document: ?Document = null,
-request: ?Request = null,
+completion_request: ?Request = null,
+definition_request: ?Request = null,
 
 const Server = struct {
     argv: []const []const u8,
@@ -77,7 +78,7 @@ const Document = struct {
     synced: usize = 0,
 };
 
-/// The completion request that has not been answered yet.
+/// A request that has not been answered yet.
 const Request = struct {
     id: i64,
     line: usize,
@@ -121,9 +122,12 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
     const doc = &lsp.document.?;
     const language = doc.language orelse {
         ed.completion_wanted = false;
+        if (ed.definition_wanted) try ed.say("No language server for this file", .{});
+        ed.definition_wanted = false;
         return;
     };
-    if (!lsp.ready) return; // a wanted completion waits
+    if (ed.definition_wanted) try ed.say("Looking for the definition...", .{});
+    if (!lsp.ready) return; // requests wait
     if (!doc.opened) {
         const text = try lsp.documentText(ed);
         defer lsp.gpa.free(text);
@@ -139,14 +143,20 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
     }
     if (ed.completion_wanted) {
         ed.completion_wanted = false;
-        try lsp.requestCompletion(ed);
+        lsp.completion_request = try lsp.ask(ed, "textDocument/completion");
     }
+    if (ed.definition_wanted) {
+        // Stays wanted until the answer; any key takes it back.
+        if (lsp.definition_request == null)
+            lsp.definition_request = try lsp.ask(ed, "textDocument/definition");
+    } else lsp.definition_request = null;
 }
 
 fn switchTo(lsp: *Lsp, ed: *Editor, path: []const u8) !void {
     const gpa = lsp.gpa;
     ed.completion_triggers = "";
-    lsp.request = null;
+    lsp.completion_request = null;
+    lsp.definition_request = null;
     if (lsp.document) |doc| if (doc.opened)
         try lsp.notify("textDocument/didClose", .{ .textDocument = .{ .uri = doc.uri } });
     lsp.freeDocument();
@@ -208,7 +218,8 @@ fn documentText(lsp: *Lsp, ed: *const Editor) ![]u8 {
     return text;
 }
 
-fn requestCompletion(lsp: *Lsp, ed: *Editor) !void {
+/// Send a request about the text at the cursor.
+fn ask(lsp: *Lsp, ed: *Editor, method: []const u8) !Request {
     const doc = &lsp.document.?;
     if (doc.synced != ed.edit_count) {
         doc.version += 1;
@@ -227,16 +238,16 @@ fn requestCompletion(lsp: *Lsp, ed: *Editor) !void {
         .character = lsp.units(ed.text.items[start..ed.cursor]),
     };
     lsp.next_id += 1;
-    lsp.request = request;
     try lsp.send(.{
         .jsonrpc = "2.0",
         .id = request.id,
-        .method = "textDocument/completion",
+        .method = method,
         .params = .{
             .textDocument = .{ .uri = doc.uri },
             .position = .{ .line = request.line, .character = request.character },
         },
     });
+    return request;
 }
 
 // ---------------------------------------------------------------- the process
@@ -283,7 +294,8 @@ fn stop(lsp: *Lsp) void {
     lsp.child.kill(lsp.io);
     lsp.server = null;
     lsp.ready = false;
-    lsp.request = null;
+    lsp.completion_request = null;
+    lsp.definition_request = null;
     lsp.incoming.clearRetainingCapacity();
     lsp.outgoing.clearRetainingCapacity();
     lsp.triggers.clearRetainingCapacity();
@@ -416,12 +428,37 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
     const result = get(message, "result") orelse .null;
 
     if (id.integer == 0) return lsp.initialized(result);
-    const request = lsp.request orelse return;
+    if (lsp.definition_request) |request| if (request.id == id.integer) {
+        lsp.definition_request = null;
+        ed.definition_wanted = false;
+        return lsp.goToDefinition(ed, result);
+    };
+    const request = lsp.completion_request orelse return;
     if (request.id != id.integer) return; // superseded by a newer request
-    lsp.request = null;
+    lsp.completion_request = null;
     const completion = try lsp.parseCompletion(ed, request, result, &arena);
     keep_arena = true;
     try ed.showCompletion(completion);
+}
+
+/// `result` is a location, a list of them, or null.
+fn goToDefinition(lsp: *Lsp, ed: *Editor, result: Value) !void {
+    const list = array(result);
+    const location = if (list.len > 0) list[0] else result;
+    // Some servers send the newer LocationLink.
+    const uri = string(location, "uri") orelse string(location, "targetUri") orelse
+        return ed.say("No definition found", .{});
+    const range = get(location, "range") orelse get(location, "targetSelectionRange") orelse .null;
+    const target = position(get(range, "start")) orelse Position{ .line = 0, .character = 0 };
+
+    const path = try uriPath(lsp.gpa, uri) orelse return ed.say("Cannot open {s}", .{uri});
+    defer lsp.gpa.free(path);
+    ed.message.clearRetainingCapacity();
+    if (!try ed.jumpToFile(path)) return;
+    const start = ed.lineOffset(target.line);
+    const line = ed.text.items[start..ed.lineEnd(start)];
+    ed.placeCursor(start + lsp.bytes(line, target.character));
+    if (list.len > 1) try ed.say("First of {d} definitions", .{list.len});
 }
 
 /// Servers may wait for an answer to their requests, even if it says nothing.
@@ -602,6 +639,15 @@ fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
     return uri.toOwnedSlice(gpa);
 }
 
+/// The path in a file URI, or null for any other.
+fn uriPath(gpa: Allocator, uri: []const u8) !?[]u8 {
+    const encoded = mem.cutPrefix(u8, uri, "file://") orelse return null;
+    if (encoded.len == 0 or encoded[0] != '/') return null;
+    const path = try gpa.dupe(u8, encoded);
+    defer gpa.free(path);
+    return try gpa.dupe(u8, std.Uri.percentDecodeInPlace(path));
+}
+
 // ---------------------------------------------------------------- tests
 
 test nextMessage {
@@ -629,6 +675,58 @@ test "file uri" {
     const uri = try fileUri(std.testing.allocator, "/a b/é.zig");
     defer std.testing.allocator.free(uri);
     try std.testing.expectEqualStrings("file:///a%20b/%C3%A9.zig", uri);
+    const path = (try uriPath(std.testing.allocator, uri)).?;
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqualStrings("/a b/é.zig", path);
+    try std.testing.expectEqual(null, try uriPath(std.testing.allocator, "https://x/y"));
+}
+
+test "definition response" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "one\ntwo\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b", .data = "x\n  é here\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const a = try std.fs.path.join(gpa, &.{ dir, "a" });
+    defer gpa.free(a);
+
+    var ed: Editor = .init(gpa, io);
+    defer ed.deinit();
+    var lsp: Lsp = .init(gpa, io);
+    defer lsp.deinit();
+    try ed.open(a);
+    const answers = struct {
+        fn give(l: *Lsp, e: *Editor, base: []const u8, file: []const u8) !void {
+            const body = try std.fmt.allocPrint(l.gpa,
+                \\{{"id":3,"result":[{{"uri":"file://{s}/{s}","range":{{"start":{{"line":1,"character":4}}}}}}]}}
+            , .{ base, file });
+            defer l.gpa.free(body);
+            l.definition_request = .{ .id = 3, .line = 0, .character = 0 };
+            try l.handle(e, body);
+        }
+    };
+    try answers.give(&lsp, &ed, dir, "a"); // past the end of the line
+    try std.testing.expectEqual(6, ed.cursor);
+    try answers.give(&lsp, &ed, dir, "b");
+    try std.testing.expect(mem.startsWith(u8, ed.text.items[ed.cursor..], "here"));
+
+    // Unsaved changes stay.
+    for ("x") |k| try ed.feed(k);
+    try answers.give(&lsp, &ed, dir, "a");
+    try std.testing.expect(mem.endsWith(u8, ed.path.?, "b"));
+    try ed.feed('u');
+    try ed.feed(0x0f); // Ctrl-O
+    try std.testing.expect(mem.endsWith(u8, ed.path.?, "a"));
+    try std.testing.expectEqual(6, ed.cursor);
+
+    lsp.definition_request = .{ .id = 4, .line = 0, .character = 0 };
+    try lsp.handle(&ed,
+        \\{"id":4,"result":null}
+    );
+    try std.testing.expectEqualStrings("No definition found", ed.message.items);
 }
 
 test "completion response" {
@@ -639,7 +737,7 @@ test "completion response" {
     defer lsp.deinit();
     for ([_]u21{ 'i', 'é', '.', 'f', 'o' }) |k| try ed.feed(k);
     try std.testing.expect(ed.completion_wanted);
-    lsp.request = .{ .id = 7, .line = 0, .character = 4 };
+    lsp.completion_request = .{ .id = 7, .line = 0, .character = 4 };
     try ed.feed('o'); // typed while the server was busy
     try lsp.handle(&ed,
         \\{"id":6,"result":[{"label":"old"}]}
@@ -678,7 +776,7 @@ test "odd messages are safe" {
         "{\"id\":2,\"method\":\"workspace/configuration\",\"params\":{\"items\":[1,2]}}",
         "{\"id\":0,\"result\":{\"capabilities\":{\"completionProvider\":{\"triggerCharacters\":[\".\",1,\"ab\"]}}}}",
     }) |body| {
-        lsp.request = .{ .id = 1, .line = 0, .character = 2 };
+        lsp.completion_request = .{ .id = 1, .line = 0, .character = 2 };
         try lsp.handle(&ed, body);
     }
     try std.testing.expectEqualStrings(".", lsp.triggers.items);

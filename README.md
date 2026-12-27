@@ -18,6 +18,7 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 | Files | `Space f` fuzzy-finds files tracked by git |
 | Symbols | `Space s` fuzzy-finds declarations in the current Zig file |
 | Completion | Opens by itself; `Up`/`Down` choose, `Tab` or `Enter` accepts, `Ctrl-E` closes, `Ctrl-N` opens |
+| Jump | `gd` to the definition, `Ctrl-O` back, `Ctrl-I` forward again |
 | Commands | `:w [file]`, `:q`, `:wq`, `:x`, `:N` (go to line), `!` to force |
 
 Most commands take a count, e.g. `3dd` or `d2w`.

@@ -59,6 +59,14 @@ completion_word: ?usize = null,
 /// Characters that open the menu; set by Lsp.zig.
 completion_triggers: []const u8 = "",
 
+/// Tells Lsp.zig to look up the definition of what is at the cursor.
+definition_wanted: bool = false,
+
+/// Places that were jumped away from, for Ctrl-O and Ctrl-I.
+jumps: std.ArrayList(Jump) = .empty,
+/// Which of `jumps` we are at; the end of the list if not on the way back.
+jump_index: usize = 0,
+
 /// Command line: `prompt` is ':' or '/'.
 prompt: u8 = ':',
 cmd: std.ArrayList(u8) = .empty,
@@ -91,6 +99,14 @@ repeatable: bool = true,
 replaying: bool = false,
 
 pub const Mode = enum { normal, insert, command, picker };
+
+const Jump = struct {
+    /// Null for text without a file name.
+    path: ?[]u8,
+    line: usize,
+    /// In bytes from the start of the line.
+    offset: usize,
+};
 
 const Edit = struct {
     pos: usize,
@@ -134,6 +150,8 @@ pub fn deinit(ed: *Editor) void {
     if (ed.path) |p| gpa.free(p);
     if (ed.picker) |*p| p.deinit();
     ed.closeCompletion();
+    for (ed.jumps.items) |jump| if (jump.path) |p| gpa.free(p);
+    ed.jumps.deinit(gpa);
 }
 
 fn clearGroups(stack: *std.ArrayList(Group), gpa: Allocator) void {
@@ -224,22 +242,25 @@ fn pickerKey(ed: *Editor, k: Key) !void {
     if (result != .accept) return;
     const item = picker.selectedItem().?;
     switch (picker.source) {
-        .files => |root| try ed.openPicked(root, picker.items.items[item]),
+        .files => |root| {
+            const full = try std.fs.path.join(ed.gpa, &.{ root, picker.items.items[item] });
+            defer ed.gpa.free(full);
+            _ = try ed.jumpToFile(full);
+        },
         .symbols => |s| {
-            ed.cursor = s.offsets[item];
-            // Center the line, unless it was in view already.
-            const line = mem.countScalar(u8, ed.text.items[0..ed.cursor], '\n');
-            if (line < ed.top or line >= ed.top + ed.height) ed.top = line -| ed.height / 2;
+            try ed.pushJump();
+            ed.placeCursor(s.offsets[item]);
         },
     }
 }
 
-fn openPicked(ed: *Editor, root: []const u8, file: []const u8) !void {
-    const full = try std.fs.path.join(ed.gpa, &.{ root, file });
-    defer ed.gpa.free(full);
-    if (ed.isCurrentFile(full)) return;
-    if (ed.modified()) return ed.say("Unsaved changes (:w first)", .{});
-
+/// Switch to the file with this absolute path, if it is not the current one,
+/// and remember where we were. Returns false, with a message, if that fails.
+pub fn jumpToFile(ed: *Editor, full: []const u8) !bool {
+    if (ed.isCurrentFile(full)) {
+        try ed.pushJump();
+        return true;
+    }
     // Prefer a path relative to the working directory.
     var path: []const u8 = full;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -248,10 +269,104 @@ fn openPicked(ed: *Editor, root: []const u8, file: []const u8) !void {
             if (rest.len > 1 and rest[0] == '/') path = rest[1..];
         }
     } else |_| {}
+    if (!try ed.mayLeave()) return false;
+    try ed.pushJump();
+    return ed.tryOpen(path);
+}
+
+fn mayLeave(ed: *Editor) !bool {
+    if (ed.modified()) try ed.say("Unsaved changes (:w first)", .{});
+    return !ed.modified();
+}
+
+fn tryOpen(ed: *Editor, path: []const u8) !bool {
     ed.open(path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => try ed.say("Cannot open \"{s}\": {t}", .{ path, err }),
+        else => {
+            try ed.say("Cannot open \"{s}\": {t}", .{ path, err });
+            return false;
+        },
     };
+    return true;
+}
+
+/// Move the cursor, and center its line unless that was in view already.
+pub fn placeCursor(ed: *Editor, pos: usize) void {
+    ed.cursor = pos;
+    ed.clampCursor();
+    const line = mem.countScalar(u8, ed.text.items[0..ed.cursor], '\n');
+    if (line < ed.top or line >= ed.top + ed.height) ed.top = line -| ed.height / 2;
+    ed.goal_col = ed.column(ed.cursor);
+}
+
+/// Start of a line, counting from 0. The last line if there are fewer.
+pub fn lineOffset(ed: *const Editor, line: usize) usize {
+    return ed.linesAway(0, line, .down) orelse 0;
+}
+
+// ---------------------------------------------------------------- jumps
+
+fn addJump(ed: *Editor) !void {
+    const start = ed.lineStart(ed.cursor);
+    const path = if (ed.path) |p| try ed.gpa.dupe(u8, p) else null;
+    errdefer if (path) |p| ed.gpa.free(p);
+    try ed.jumps.append(ed.gpa, .{
+        .path = path,
+        .line = mem.countScalar(u8, ed.text.items[0..start], '\n'),
+        .offset = ed.cursor - start,
+    });
+}
+
+/// Remember the current place before jumping away from it.
+fn pushJump(ed: *Editor) !void {
+    while (ed.jumps.items.len > ed.jump_index) {
+        if (ed.jumps.pop().?.path) |p| ed.gpa.free(p);
+    }
+    if (ed.jumps.items.len >= 100) {
+        if (ed.jumps.orderedRemove(0).path) |p| ed.gpa.free(p);
+    }
+    try ed.addJump();
+    ed.jump_index = ed.jumps.items.len;
+}
+
+fn samePath(a: ?[]const u8, b: ?[]const u8) bool {
+    return mem.eql(u8, a orelse "", b orelse "");
+}
+
+/// Go to the closest older or newer place that is not where we are.
+fn travel(ed: *Editor, older: bool) !void {
+    if (older and ed.jump_index == ed.jumps.items.len) {
+        // So that we can come back here.
+        try ed.addJump();
+    }
+    var i = ed.jump_index;
+    while (if (older) i > 0 else i + 1 < ed.jumps.items.len) {
+        i = if (older) i - 1 else i + 1;
+        const jump = ed.jumps.items[i];
+        const same_file = samePath(jump.path, ed.path);
+        if (same_file) {
+            const target = ed.jumpOffset(jump);
+            if (target == ed.cursor) continue;
+            ed.placeCursor(target);
+        } else {
+            const path = jump.path orelse continue;
+            if (!try ed.mayLeave() or !try ed.tryOpen(path)) return;
+            ed.placeCursor(ed.jumpOffset(jump));
+        }
+        ed.jump_index = i;
+        return;
+    }
+    try ed.say("No {s} place to go to", .{if (older) "older" else "newer"});
+}
+
+/// The text may have changed since, so this can be off, but always valid.
+fn jumpOffset(ed: *const Editor, jump: Jump) usize {
+    const start = ed.lineOffset(jump.line);
+    const end = @min(start + jump.offset, ed.lineEnd(start));
+    var pos = start;
+    while (ed.next(pos) <= end and pos < end) pos = ed.next(pos);
+    // As in normal mode, not past the last character.
+    return if (pos > start and pos == ed.lineEnd(start)) ed.prev(pos) else pos;
 }
 
 fn isCurrentFile(ed: *Editor, path: []const u8) bool {
@@ -782,6 +897,7 @@ fn idle(ed: *const Editor) bool {
 
 /// Handle one key press.
 pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
+    ed.definition_wanted = false;
     if (!ed.replaying) {
         if (ed.idle()) {
             ed.recording.clearRetainingCapacity();
@@ -889,10 +1005,17 @@ fn normalKey(ed: *Editor, k: Key) !void {
             }
             return ed.normalKey(k);
         },
-        'g' => return ed.applyMotion(if (k == 'g')
-            (try ed.motion('G', n, true)).?
-        else
-            .{ .pos = null }),
+        'g' => if (k == 'd' and ed.op == 0) {
+            ed.clearPending();
+            ed.definition_wanted = true;
+            return;
+        } else {
+            if (k == 'g' and ed.op == 0) try ed.pushJump();
+            return ed.applyMotion(if (k == 'g')
+                (try ed.motion('G', n, true)).?
+            else
+                .{ .pos = null });
+        },
         else => |how| return ed.applyMotion(ed.findChar(how, k, n)),
     }
 
@@ -901,6 +1024,7 @@ fn normalKey(ed: *Editor, k: Key) !void {
             ed.prefix = k;
             return;
         },
+        'G', 'n', 'N' => if (ed.op == 0) try ed.pushJump(),
         // Space is the leader key, except after an operator.
         ' ' => if (ed.op == 0) {
             ed.prefix = k;
@@ -983,6 +1107,8 @@ fn normalKey(ed: *Editor, k: Key) !void {
             for (0..n) |_| for (ed.last_change.items) |key| try ed.feed(key);
         },
 
+        ctrl('o') => try ed.travel(true),
+        '\t' => try ed.travel(false), // the same key as Ctrl-I
         ctrl('d') => ed.scroll(@max(ed.height / 2, 1), true),
         ctrl('u') => ed.scroll(@max(ed.height / 2, 1), false),
         ctrl('f'), input.page_down => ed.scroll(ed.height, true),
@@ -1315,7 +1441,10 @@ fn commandKey(ed: *Editor, k: Key) !void {
             ed.mode = .normal;
             if (ed.prompt == ':') return ed.execute(mem.trim(u8, ed.cmd.items, " "));
             if (ed.cmd.items.len > 0) mem.swap(std.ArrayList(u8), &ed.cmd, &ed.search);
-            if (try ed.find(ed.cursor, true)) |pos| ed.cursor = pos;
+            if (try ed.find(ed.cursor, true)) |pos| {
+                try ed.pushJump();
+                ed.cursor = pos;
+            }
             ed.clampCursor();
         },
         else => {
@@ -1331,6 +1460,7 @@ fn commandKey(ed: *Editor, k: Key) !void {
 fn execute(ed: *Editor, line: []const u8) !void {
     if (line.len == 0) return;
     if (std.fmt.parseInt(usize, line, 10)) |number| {
+        try ed.pushJump();
         ed.cursor = (try ed.motion('G', @max(number, 1), true)).?.pos.?;
         return ed.clampCursor();
     } else |_| {}
@@ -1616,6 +1746,37 @@ test "jump to a symbol" {
     try std.testing.expectEqual(.normal, ed.mode);
     try std.testing.expectEqual(16, ed.cursor);
     try std.testing.expect(!ed.modified());
+}
+
+test "jumping back and forth" {
+    var ed: Editor = .init(std.testing.allocator, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(ed.gpa, "a\nbé\nc foo\nd");
+    const expect = struct {
+        fn at(e: *Editor, k: Key, cursor: usize) !void {
+            try e.feed(k);
+            try std.testing.expectEqual(cursor, e.cursor);
+        }
+    };
+    for ("jl") |k| try ed.feed(k); // on the é, at 3
+    try expect.at(&ed, 'G', 12);
+    for ("/foo\r") |k| try ed.feed(k);
+    try expect.at(&ed, ctrl('o'), 12);
+    try expect.at(&ed, ctrl('o'), 3);
+    try expect.at(&ed, ctrl('o'), 3);
+    try expect.at(&ed, '\t', 12);
+    try expect.at(&ed, '\t', 8);
+    try expect.at(&ed, '\t', 8);
+    // A new jump forgets the newer places.
+    try expect.at(&ed, ctrl('o'), 12);
+    for ("gg") |k| try ed.feed(k);
+    try expect.at(&ed, '\t', 0);
+    try expect.at(&ed, ctrl('o'), 12);
+    // Lines may be gone.
+    for (":2\rdG") |k| try ed.feed(k);
+    try expect.at(&ed, ctrl('o'), 0);
+    for (0..150) |_| try ed.feed('G');
+    try std.testing.expect(ed.jumps.items.len <= 100);
 }
 
 test "modified tracks undo" {

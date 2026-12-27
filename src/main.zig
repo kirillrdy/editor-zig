@@ -168,6 +168,7 @@ test {
     _ = input;
     _ = Lsp;
     _ = @import("Completion.zig");
+    _ = @import("Diagnostics.zig");
     _ = @import("Picker.zig");
     _ = @import("fzy.zig");
     _ = @import("syntax.zig");

@@ -3,6 +3,7 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Completion = @import("Completion.zig");
+const Diagnostics = @import("Diagnostics.zig");
 const Editor = @import("Editor.zig");
 const Picker = @import("Picker.zig");
 const fzy = @import("fzy.zig");
@@ -51,19 +52,25 @@ pub fn textWidth(text: []const u8) usize {
 
 /// Append the part of `text` that is visible in columns left..left+cols.
 fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usize, cols: usize) !void {
-    return drawStyled(out, gpa, text, &.{}, left, cols);
+    return drawStyled(out, gpa, text, &.{}, &.{}, left, cols);
 }
 
-/// Like drawText, with a style for each byte. `styles` may also be empty.
+/// Part of a line, in bytes.
+const Range = struct { start: usize, end: usize };
+
+/// Like drawText, with a style for each byte, and some parts underlined.
+/// `styles` may also be empty.
 fn drawStyled(
     out: *std.ArrayList(u8),
     gpa: Allocator,
     text: []const u8,
     styles: []const syntax.Style,
+    underlined: []const Range,
     left: usize,
     cols: usize,
 ) !void {
     var current: syntax.Style = .none;
+    var is_underlined = false;
     const right = left + cols;
     var i: usize = 0;
     var col: usize = 0;
@@ -75,9 +82,15 @@ fn drawStyled(
             const visible = @min(next, right) -| @max(col, left);
             try out.appendNTimes(gpa, ' ', visible);
         } else if (col >= left) {
-            if (styles.len > 0 and styles[i] != current) {
-                current = styles[i];
-                try out.appendSlice(gpa, current.code());
+            const style = if (styles.len > 0) styles[i] else .none;
+            const underline = for (underlined) |range| {
+                if (i >= range.start and i < range.end) break true;
+            } else false;
+            if (style != current or underline != is_underlined) {
+                current = style;
+                is_underlined = underline;
+                try out.appendSlice(gpa, style.code());
+                if (underline) try out.appendSlice(gpa, "\x1b[4m");
             }
             if (c.cp) |cp| switch (cp) {
                 0...0x1f, 0x7f => try out.appendSlice(gpa, &.{ '^', @as(u8, @intCast(cp)) ^ 0x40 }),
@@ -89,7 +102,7 @@ fn drawStyled(
         i += c.len;
         col = next;
     }
-    if (current != .none) try out.appendSlice(gpa, syntax.Style.none.code());
+    if (current != .none or is_underlined) try out.appendSlice(gpa, syntax.Style.none.code());
 }
 
 /// Width of the line number column, including the space after it. Zero when
@@ -102,7 +115,11 @@ fn gutterWidth(line_count: usize, cols: usize) usize {
 /// Scroll so the cursor is visible, then draw the whole screen into `out`.
 pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !void {
     const text = ed.text.items;
-    const gutter = gutterWidth(mem.countScalar(u8, text, '\n') + 1, cols);
+    // Signs for errors go left of the line numbers.
+    const diagnostics: Diagnostics = ed.diagnostics orelse .{ .arena = undefined, .items = &.{} };
+    const signs: usize = if (diagnostics.items.len > 0 and cols > 20) 2 else 0;
+    const numbers = gutterWidth(mem.countScalar(u8, text, '\n') + 1, cols - signs);
+    const gutter = signs + numbers;
     const text_cols = cols - gutter;
     const height = @max(rows, 3) - 2;
     ed.height = height;
@@ -121,20 +138,36 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
     var highlighter: syntax.Highlighter = .{};
     defer highlighter.deinit(gpa);
 
+    // The message for the cursor line, if there was no room for it there.
+    var hidden_message = false;
+
     var start: ?usize = line_start;
     for (ed.top..line) |_| start = ed.lineStart(start.? - 1);
     for (ed.top..ed.top + height) |row| {
         if (start) |s| {
-            if (gutter > 0) {
+            const end = ed.lineEnd(s);
+            const in_line = diagnostics.inLine(s, end);
+            const worst = Diagnostics.worst(in_line);
+            if (signs > 0) {
+                if (worst) |item|
+                    try out.print(gpa, "{s}{c} \x1b[m", .{ item.severity.code(), item.severity.sign() })
+                else
+                    try out.appendSlice(gpa, "  ");
+            }
+            if (numbers > 0) {
                 // Distance from the cursor, or the real number on its own line.
                 const number = if (row == line) line + 1 else @max(row, line) - @min(row, line);
                 if (row != line) try out.appendSlice(gpa, "\x1b[2m");
-                try out.print(gpa, "{d: >[1]} ", .{ number, gutter - 1 });
+                try out.print(gpa, "{d: >[1]} ", .{ number, numbers - 1 });
                 if (row != line) try out.appendSlice(gpa, "\x1b[m");
             }
-            const end = ed.lineEnd(s);
             const styles = if (highlight) try highlighter.run(gpa, text[s..end]) else &.{};
-            try drawStyled(out, gpa, text[s..end], styles, ed.left, text_cols);
+            var buf: [16]Range = undefined;
+            const underlined = underlines(diagnostics, text, s, end, &buf);
+            try drawStyled(out, gpa, text[s..end], styles, underlined, ed.left, text_cols);
+            if (row == line) if (worst) |item| {
+                hidden_message = !try drawMessage(out, gpa, in_line.len, item, textWidth(text[s..end]) -| ed.left, text_cols);
+            };
             start = if (end < text.len) end + 1 else null;
         } else try out.append(gpa, '~');
         try out.appendSlice(gpa, "\x1b[K\r\n");
@@ -174,11 +207,16 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
             var hint: []const u8 = "-- INSERT --";
             if (ed.completion) |c| {
                 const detail = c.selectedItem().detail;
-                if (detail.len > 0) hint = detail[0 .. mem.findScalar(u8, detail, '\n') orelse detail.len];
+                if (detail.len > 0) hint = firstLine(detail);
             } else if (ed.message.items.len > 0) hint = ed.message.items;
             try drawText(out, gpa, hint, 0, cols);
         },
-        .normal => try drawText(out, gpa, ed.message.items, 0, cols),
+        .normal => if (hidden_message and ed.message.items.len == 0) {
+            const item = Diagnostics.worst(diagnostics.inLine(line_start, ed.lineEnd(line_start))).?;
+            try out.appendSlice(gpa, item.severity.code());
+            try drawText(out, gpa, firstLine(item.message), 0, cols);
+            try out.appendSlice(gpa, "\x1b[m");
+        } else try drawText(out, gpa, ed.message.items, 0, cols),
         .picker => {},
     }
     try out.appendSlice(gpa, "\x1b[K");
@@ -197,6 +235,45 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
     try out.print(gpa, "\x1b[{d};{d}H\x1b[{d} q\x1b[?25h", .{
         cur_row, cur_col, @as(u8, if (bar) 6 else 2),
     });
+}
+
+fn firstLine(text: []const u8) []const u8 {
+    return text[0 .. mem.findScalar(u8, text, '\n') orelse text.len];
+}
+
+/// The parts of the line at start..end that have an error or warning. More
+/// than fit in `buf` are left out.
+fn underlines(diagnostics: Diagnostics, text: []const u8, start: usize, end: usize, buf: []Range) []const Range {
+    var len: usize = 0;
+    for (diagnostics.items) |item| {
+        if (item.start > end) break;
+        if (len == buf.len) break;
+        // At least one character, so that there is something to see.
+        const item_end = if (item.end > item.start or item.start >= text.len)
+            item.end
+        else
+            item.start + charAt(text[item.start..], 0).len;
+        if (item_end <= start or item.start == end) continue;
+        buf[len] = .{ .start = item.start -| start, .end = @min(item_end, end) - start };
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// Draw the message of `item` after its line, which ends at `col`. There is
+/// one block for each of the `count` problems in the line. Returns whether
+/// the message fit.
+fn drawMessage(out: *std.ArrayList(u8), gpa: Allocator, count: usize, item: Diagnostics.Item, col: usize, cols: usize) !bool {
+    if (col >= cols) return false;
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(gpa);
+    try line.appendSlice(gpa, "    ");
+    for (0..@min(count, 10)) |_| try line.appendSlice(gpa, " ■");
+    try line.print(gpa, " {s}", .{firstLine(item.message)});
+    try out.appendSlice(gpa, item.severity.code());
+    try drawText(out, gpa, line.items, 0, cols - col);
+    try out.appendSlice(gpa, "\x1b[m");
+    return textWidth(line.items) <= cols - col;
 }
 
 /// Screen area, 1-based, including the border.
@@ -278,7 +355,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
                 continue;
             }
             const styles = if (preview.is_zig) try highlighter.run(gpa, text) else &.{};
-            try drawStyled(out, gpa, text, styles, 0, preview_width - 2);
+            try drawStyled(out, gpa, text, styles, &.{}, 0, preview_width - 2);
             try out.appendNTimes(gpa, ' ', (preview_width - 2) -| textWidth(text));
         }
     }
@@ -471,6 +548,40 @@ test "completion menu fits any window size" {
             try render(&ed, &out, gpa, rows, cols);
         };
         try ed.feed('\x1b');
+    }
+}
+
+test "diagnostics are shown" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(gpa, "ab cd\nef\n\n");
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    const items = try arena.allocator().dupe(Diagnostics.Item, &.{
+        .{ .start = 3, .end = 5, .severity = .@"error", .message = "bad\nmore" },
+        .{ .start = 7, .end = 7, .severity = .warning, .message = "hm" },
+        .{ .start = 9, .end = 9, .severity = .hint, .message = "" },
+        .{ .start = 10, .end = 10, .severity = .information, .message = "end" },
+    });
+    ed.setDiagnostics(.init(arena, items));
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    try render(&ed, &out, gpa, 8, 40);
+    const red = comptime Diagnostics.Severity.code(.@"error");
+    const yellow = comptime Diagnostics.Severity.code(.warning);
+    try std.testing.expect(mem.find(u8, out.items, red ++ "E \x1b[m  1 ab \x1b[m\x1b[4mcd\x1b[m" ++
+        red ++ "     ■ bad\x1b[m\x1b[K") != null);
+    // Only the cursor line has its message.
+    try std.testing.expect(mem.find(u8, out.items, yellow ++ "W \x1b[m\x1b[2m  1 \x1b[me\x1b[m\x1b[4mf\x1b[m\x1b[K") != null);
+    try std.testing.expect(mem.find(u8, out.items, "hm") == null);
+
+    for (0..5) |_| {
+        for (1..9) |rows| for (1..45) |cols| {
+            out.clearRetainingCapacity();
+            try render(&ed, &out, gpa, rows, cols);
+        };
+        try ed.feed('j');
     }
 }
 

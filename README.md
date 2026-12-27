@@ -27,6 +27,10 @@ New lines keep the indentation. In Zig files they go one level deeper after an
 opening bracket, and a closing bracket lines up with its opening line. Pasted
 text is inserted unchanged.
 
+Errors and warnings from the language server are underlined and marked with a
+sign; the message shows on the cursor's line. zls only finds real compile errors
+(such as type errors) if `build.zig` has a step called `check`, and after saving.
+
 Line numbers are relative to the cursor; the cursor's own line shows its real number.
 
 ## Layout
@@ -37,6 +41,7 @@ Line numbers are relative to the cursor; the cursor's own line shows its real nu
 - `src/Lsp.zig`: language server client (zls, nil, gopls, lua-language-server,
   typescript-language-server).
 - `src/Completion.zig`: the completion menu.
+- `src/Diagnostics.zig`: errors and warnings.
 - `src/syntax.zig`: Zig syntax highlighting (kanagawa colors, needs a truecolor terminal).
 - `src/display.zig`: character widths and drawing.
 - `src/input.zig`: terminal bytes to keys.

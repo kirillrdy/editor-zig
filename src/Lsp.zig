@@ -1,6 +1,6 @@
 //! Language server client: runs the server for the current file, and asks it
-//! for completions and definitions. Never blocks: main.zig polls the pipes, and
-//! calls `receive` and `update`.
+//! for completions and definitions, and passes on the errors it finds. Never
+//! blocks: main.zig polls the pipes, and calls `receive` and `update`.
 const Lsp = @This();
 
 const std = @import("std");
@@ -11,6 +11,7 @@ const Allocator = mem.Allocator;
 const Value = std.json.Value;
 const Editor = @import("Editor.zig");
 const Completion = @import("Completion.zig");
+const Diagnostics = @import("Diagnostics.zig");
 
 const max_message = 256 * 1024 * 1024;
 
@@ -76,6 +77,8 @@ const Document = struct {
     version: i64 = 1,
     /// The editor's edit count when the server last got the text.
     synced: usize = 0,
+    /// The editor's save count when the server was last told of one.
+    saved: usize = 0,
 };
 
 /// A request that has not been answered yet.
@@ -139,7 +142,14 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         } });
         doc.opened = true;
         doc.synced = ed.edit_count;
+        doc.saved = ed.save_count;
         ed.completion_triggers = lsp.triggers.items;
+    }
+    // While typing, only completions need the server to keep up.
+    if (ed.mode != .insert) try lsp.syncText(ed);
+    if (doc.saved != ed.save_count) {
+        doc.saved = ed.save_count;
+        try lsp.notify("textDocument/didSave", .{ .textDocument = .{ .uri = doc.uri } });
     }
     if (ed.completion_wanted) {
         ed.completion_wanted = false;
@@ -218,19 +228,24 @@ fn documentText(lsp: *Lsp, ed: *const Editor) ![]u8 {
     return text;
 }
 
+/// Send the text if it changed.
+fn syncText(lsp: *Lsp, ed: *Editor) !void {
+    const doc = &lsp.document.?;
+    if (doc.synced == ed.edit_count) return;
+    doc.version += 1;
+    doc.synced = ed.edit_count;
+    const text = try lsp.documentText(ed);
+    defer lsp.gpa.free(text);
+    try lsp.notify("textDocument/didChange", .{
+        .textDocument = .{ .uri = doc.uri, .version = doc.version },
+        .contentChanges = .{.{ .text = text }},
+    });
+}
+
 /// Send a request about the text at the cursor.
 fn ask(lsp: *Lsp, ed: *Editor, method: []const u8) !Request {
+    try lsp.syncText(ed);
     const doc = &lsp.document.?;
-    if (doc.synced != ed.edit_count) {
-        doc.version += 1;
-        doc.synced = ed.edit_count;
-        const text = try lsp.documentText(ed);
-        defer lsp.gpa.free(text);
-        try lsp.notify("textDocument/didChange", .{
-            .textDocument = .{ .uri = doc.uri, .version = doc.version },
-            .contentChanges = .{.{ .text = text }},
-        });
-    }
     const start = ed.lineStart(ed.cursor);
     const request: Request = .{
         .id = lsp.next_id,
@@ -280,10 +295,14 @@ fn launch(lsp: *Lsp, server: usize, root: []const u8) !void {
             .workspaceFolders = .{.{ .uri = uri, .name = std.fs.path.basename(root) }},
             .capabilities = .{
                 .general = .{ .positionEncodings = .{ "utf-8", "utf-16" } },
-                .textDocument = .{ .completion = .{
-                    .completionItem = .{ .snippetSupport = false },
-                    .contextSupport = false,
-                } },
+                .textDocument = .{
+                    .synchronization = .{ .didSave = true },
+                    .publishDiagnostics = .{ .versionSupport = true },
+                    .completion = .{
+                        .completionItem = .{ .snippetSupport = false },
+                        .contextSupport = false,
+                    },
+                },
             },
         },
     });
@@ -308,6 +327,7 @@ fn fail(lsp: *Lsp, ed: *Editor) !void {
     lsp.stop();
     if (lsp.document) |*doc| doc.language = null;
     ed.completion_triggers = "";
+    ed.clearDiagnostics();
     try ed.say("{s} stopped: no more completion", .{servers[server].argv[0]});
 }
 
@@ -422,7 +442,17 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
         else => return, // skip what we cannot read
     };
 
-    const id = get(message, "id") orelse return; // notifications don't matter to us
+    const id = get(message, "id") orelse {
+        // Of the notifications, only this one matters to us.
+        const method = string(message, "method") orelse return;
+        if (!mem.eql(u8, method, "textDocument/publishDiagnostics")) return;
+        const diagnostics = try lsp.parseDiagnostics(ed, get(message, "params") orelse return, &arena);
+        if (diagnostics) |d| {
+            keep_arena = true;
+            ed.setDiagnostics(d);
+        }
+        return;
+    };
     if (string(message, "method")) |method| return lsp.answer(id, method, message);
     if (id != .integer) return;
     const result = get(message, "result") orelse .null;
@@ -439,6 +469,47 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
     const completion = try lsp.parseCompletion(ed, request, result, &arena);
     keep_arena = true;
     try ed.showCompletion(completion);
+}
+
+/// The result refers to `arena` and takes it over. Null if this is about
+/// another file or an older version of the text.
+fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.ArenaAllocator) !?Diagnostics {
+    const doc = lsp.document orelse return null;
+    // Positions would be off. An answer to the newer text will follow.
+    if (!doc.opened or doc.synced != ed.edit_count) return null;
+    if (get(params, "version")) |version| {
+        if (version == .integer and version.integer != doc.version) return null;
+    }
+    // Compare paths, since servers may encode characters differently.
+    const theirs = try uriPath(arena.allocator(), string(params, "uri") orelse return null) orelse return null;
+    const ours = (try uriPath(arena.allocator(), doc.uri)).?;
+    if (!mem.eql(u8, theirs, ours)) return null;
+
+    const text = ed.text.items;
+    const source = array(get(params, "diagnostics"));
+    const starts = try lineStarts(arena.allocator(), text);
+    var items: std.ArrayList(Diagnostics.Item) = try .initCapacity(arena.allocator(), source.len);
+    for (source) |value| {
+        const range = get(value, "range") orelse continue;
+        const start = lsp.offset(text, starts, position(get(range, "start")) orelse continue);
+        const end = lsp.offset(text, starts, position(get(range, "end")) orelse continue);
+        const severity: Diagnostics.Severity = switch (get(value, "severity") orelse .null) {
+            .integer => |n| switch (n) {
+                2 => .warning,
+                3 => .information,
+                4 => .hint,
+                else => .@"error",
+            },
+            else => .@"error",
+        };
+        items.appendAssumeCapacity(.{
+            .start = start,
+            .end = @max(start, end),
+            .severity = severity,
+            .message = string(value, "message") orelse "",
+        });
+    }
+    return .init(arena.*, items.items);
 }
 
 /// `result` is a location, a list of them, or null.
@@ -628,6 +699,21 @@ fn bytes(lsp: *const Lsp, text: []const u8, count: usize) usize {
     return text.len;
 }
 
+fn lineStarts(gpa: Allocator, text: []const u8) ![]const usize {
+    var starts: std.ArrayList(usize) = .empty;
+    errdefer starts.deinit(gpa);
+    try starts.append(gpa, 0);
+    for (text, 0..) |byte, i| if (byte == '\n') try starts.append(gpa, i + 1);
+    return starts.toOwnedSlice(gpa);
+}
+
+fn offset(lsp: *const Lsp, text: []const u8, starts: []const usize, at: Position) usize {
+    if (at.line >= starts.len) return text.len;
+    const start = starts[at.line];
+    const end = if (at.line + 1 < starts.len) starts[at.line + 1] - 1 else text.len;
+    return start + lsp.bytes(text[start..end], at.character);
+}
+
 fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
     var uri: std.ArrayList(u8) = .empty;
     errdefer uri.deinit(gpa);
@@ -754,6 +840,52 @@ test "completion response" {
     try std.testing.expectEqualStrings("Function", ed.completion.?.selectedItem().kind);
     try ed.feed('\r');
     try std.testing.expectEqualStrings("é.food()", ed.text.items);
+}
+
+test "diagnostics" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    var lsp: Lsp = .init(gpa, std.testing.io);
+    defer lsp.deinit();
+    try ed.text.appendSlice(gpa, "one\né bad\nx");
+    lsp.document = .{
+        .path = try gpa.dupe(u8, "a b"),
+        .uri = try fileUri(gpa, "/a b"),
+        .opened = true,
+        .synced = ed.edit_count,
+    };
+    const message =
+        \\{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///a b","diagnostics":[
+        \\ {"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"message":"oh"},
+        \\ {"range":{"start":{"line":9,"character":2},"end":{"line":9,"character":5}},"severity":2}, 1]}}
+    ;
+    try lsp.handle(&ed, message);
+    const items = ed.diagnostics.?.items;
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expectEqual(7, items[0].start);
+    try std.testing.expectEqual(10, items[0].end);
+    try std.testing.expectEqual(12, items[1].start);
+
+    // They move along with the text, and undo.
+    for ("ggOnew\x1b") |k| try ed.feed(k);
+    try std.testing.expectEqual(11, ed.diagnostics.?.items[0].start);
+    try ed.feed('u');
+    try std.testing.expectEqual(7, ed.diagnostics.?.items[0].start);
+
+    // The text is newer than what the server saw.
+    const none =
+        \\{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///a%20b","diagnostics":[]}}
+    ;
+    try lsp.handle(&ed, none);
+    try std.testing.expectEqual(2, ed.diagnostics.?.items.len);
+    // In insert mode, they wait.
+    try ed.feed('i');
+    lsp.document.?.synced = ed.edit_count;
+    try lsp.handle(&ed, none);
+    try std.testing.expectEqual(2, ed.diagnostics.?.items.len);
+    try ed.feed(0x1b);
+    try std.testing.expectEqual(0, ed.diagnostics.?.items.len);
 }
 
 test "odd messages are safe" {

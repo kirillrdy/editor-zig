@@ -9,6 +9,7 @@ const mem = std.mem;
 const display = @import("display.zig");
 const input = @import("input.zig");
 const Completion = @import("Completion.zig");
+const Diagnostics = @import("Diagnostics.zig");
 const Picker = @import("Picker.zig");
 const syntax = @import("syntax.zig");
 const Key = input.Key;
@@ -58,6 +59,14 @@ completion_wanted: bool = false,
 completion_word: ?usize = null,
 /// Characters that open the menu; set by Lsp.zig.
 completion_triggers: []const u8 = "",
+
+/// Errors and warnings to show; set by Lsp.zig.
+diagnostics: ?Diagnostics = null,
+/// Newer ones that arrived in insert mode. They are held back until it ends,
+/// because half-typed code is full of errors.
+new_diagnostics: ?Diagnostics = null,
+/// Goes up whenever the file is saved.
+save_count: usize = 0,
 
 /// Tells Lsp.zig to look up the definition of what is at the cursor.
 definition_wanted: bool = false,
@@ -150,6 +159,7 @@ pub fn deinit(ed: *Editor) void {
     if (ed.path) |p| gpa.free(p);
     if (ed.picker) |*p| p.deinit();
     ed.closeCompletion();
+    ed.clearDiagnostics();
     for (ed.jumps.items) |jump| if (jump.path) |p| gpa.free(p);
     ed.jumps.deinit(gpa);
 }
@@ -181,6 +191,7 @@ pub fn open(ed: *Editor, path: []const u8) !void {
     const len = ed.text.items.len;
     ed.edit_count += 1;
     ed.closeCompletion();
+    ed.clearDiagnostics();
     ed.loaded_empty = len == 0;
     ed.final_newline = len == 0 or ed.text.items[len - 1] == '\n';
     if (len > 0 and ed.final_newline) ed.text.shrinkRetainingCapacity(len - 1);
@@ -440,11 +451,22 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
     try ed.say("\"{s}\" {d} lines written", .{ path, ed.lineCount() });
 
     if (ed.path == null) ed.path = try ed.gpa.dupe(u8, path);
-    if (mem.eql(u8, path, ed.path.?)) ed.saved_id = ed.stateId();
+    if (mem.eql(u8, path, ed.path.?)) {
+        ed.saved_id = ed.stateId();
+        ed.save_count += 1;
+    }
     return true;
 }
 
 // ---------------------------------------------------------------- edits and undo
+
+/// Change the text without recording it for undo.
+fn splice(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
+    try ed.text.replaceRange(ed.gpa, pos, len, bytes);
+    ed.edit_count += 1;
+    if (ed.diagnostics) |*d| d.shift(pos, len, bytes.len);
+    if (ed.new_diagnostics) |*d| d.shift(pos, len, bytes.len);
+}
 
 /// Identifies the current text: equal ids mean equal text.
 fn stateId(ed: *const Editor) usize {
@@ -460,7 +482,6 @@ pub fn modified(ed: *const Editor) bool {
 /// `text`.
 fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
     if (len == 0 and bytes.len == 0) return;
-    ed.edit_count += 1;
     const gpa = ed.gpa;
     clearGroups(&ed.redo_stack, gpa);
     if (!ed.group_open) {
@@ -482,18 +503,17 @@ fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
         try inserted.appendSlice(gpa, bytes);
         try edits.append(gpa, .{ .pos = pos, .removed = removed, .inserted = inserted });
     }
-    try ed.text.replaceRange(gpa, pos, len, bytes);
+    try ed.splice(pos, len, bytes);
 }
 
 fn undo(ed: *Editor) !void {
     try ed.redo_stack.ensureUnusedCapacity(ed.gpa, 1);
     const group = ed.undo_stack.pop() orelse return ed.say("Already at oldest change", .{});
-    ed.edit_count += 1;
     var i = group.edits.items.len;
     while (i > 0) {
         i -= 1;
         const e = group.edits.items[i];
-        try ed.text.replaceRange(ed.gpa, e.pos, e.inserted.items.len, e.removed);
+        try ed.splice(e.pos, e.inserted.items.len, e.removed);
     }
     ed.cursor = group.cursor;
     ed.redo_stack.appendAssumeCapacity(group);
@@ -502,9 +522,8 @@ fn undo(ed: *Editor) !void {
 fn redo(ed: *Editor) !void {
     try ed.undo_stack.ensureUnusedCapacity(ed.gpa, 1);
     const group = ed.redo_stack.pop() orelse return ed.say("Already at newest change", .{});
-    ed.edit_count += 1;
     for (group.edits.items) |e|
-        try ed.text.replaceRange(ed.gpa, e.pos, e.removed.len, e.inserted.items);
+        try ed.splice(e.pos, e.removed.len, e.inserted.items);
     ed.cursor = @min(group.edits.items[0].pos, ed.text.items.len);
     ed.undo_stack.appendAssumeCapacity(group);
 }
@@ -924,6 +943,7 @@ pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
         .picker => try ed.pickerKey(k),
     }
 
+    ed.showDiagnostics();
     if (!ed.keep_goal) ed.goal_col = ed.column(ed.cursor);
     if (ed.idle()) {
         ed.group_open = false;
@@ -1274,6 +1294,29 @@ fn scroll(ed: *Editor, lines: usize, down: bool) void {
     ed.top = @min(ed.top, mem.countScalar(u8, ed.text.items[0..start], '\n'));
     ed.cursor = ed.atColumn(start, ed.goal_col);
     ed.clampCursor();
+}
+
+// ---------------------------------------------------------------- diagnostics
+
+pub fn clearDiagnostics(ed: *Editor) void {
+    if (ed.diagnostics) |*d| d.deinit();
+    if (ed.new_diagnostics) |*d| d.deinit();
+    ed.diagnostics = null;
+    ed.new_diagnostics = null;
+}
+
+/// Takes ownership.
+pub fn setDiagnostics(ed: *Editor, diagnostics: Diagnostics) void {
+    if (ed.new_diagnostics) |*d| d.deinit();
+    ed.new_diagnostics = diagnostics;
+    ed.showDiagnostics();
+}
+
+fn showDiagnostics(ed: *Editor) void {
+    if (ed.mode == .insert or ed.new_diagnostics == null) return;
+    if (ed.diagnostics) |*d| d.deinit();
+    ed.diagnostics = ed.new_diagnostics;
+    ed.new_diagnostics = null;
 }
 
 // ---------------------------------------------------------------- completion

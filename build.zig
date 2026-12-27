@@ -19,6 +19,10 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
     b.step("run", "Run the editor").dependOn(&run_cmd.step);
 
+    // zls runs this step to find errors, and shows them in the editor.
+    const check = b.addExecutable(.{ .name = "zvi", .root_module = exe.root_module });
+    b.step("check", "Look for compile errors only").dependOn(&check.step);
+
     const tests = b.addTest(.{ .root_module = exe.root_module });
     b.step("test", "Run tests").dependOn(&b.addRunArtifact(tests).step);
 }

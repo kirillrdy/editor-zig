@@ -322,6 +322,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
         .symbols => "LSP Document Symbols",
         .problems => "Document Diagnostics",
         .locations => |l| l.title,
+        .grep => |g| g.title,
     });
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(gpa);
@@ -332,7 +333,8 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     try drawText(out, gpa, line.items, left, inner);
     try out.appendNTimes(gpa, ' ', inner -| (used - left));
     line.clearRetainingCapacity();
-    try line.print(gpa, "{d} / {d}", .{ p.matches.items.len, p.items.items.len });
+    const more = p.source == .grep and p.source.grep.truncated;
+    try line.print(gpa, "{d} / {d}{s}", .{ p.matches.items.len, p.items.items.len, if (more) "+" else "" });
     if (used + 1 + line.items.len <= inner) {
         try moveTo(out, gpa, prompt.row + 1, prompt.col + 1 + inner - line.items.len);
         try out.print(gpa, "\x1b[2m{s}\x1b[m", .{line.items});
@@ -454,7 +456,7 @@ fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, i
     var buf: [256]usize = undefined;
     const positions = try p.positions(item, &buf);
     switch (p.source) {
-        .files, .locations => return drawMatch(out, gpa, item, positions, width),
+        .files, .locations, .grep => return drawMatch(out, gpa, item, positions, width),
         .problems => |s| {
             // The sign and position, then the message.
             const problem = s.list[index];

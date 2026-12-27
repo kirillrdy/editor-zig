@@ -345,7 +345,7 @@ fn fail(lsp: *Lsp, ed: *Editor) !void {
     try ed.say("{s} stopped: no more completion", .{servers[server].argv[0]});
 }
 
-fn setNonBlocking(fd: posix.fd_t) !void {
+pub fn setNonBlocking(fd: posix.fd_t) !void {
     const flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
     if (posix.errno(flags) != .SUCCESS) return error.Unexpected;
     const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });

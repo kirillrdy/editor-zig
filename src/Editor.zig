@@ -317,15 +317,63 @@ fn pickBuffer(ed: *Editor) !void {
     }, labels);
 }
 
+/// Ctrl-G: pick one of the lines with the word at the cursor.
+fn pickWord(ed: *Editor) !void {
+    const word = ed.wordAtCursor() orelse return ed.say("No word under the cursor", .{});
+    try ed.pickSearch(word);
+}
+
+/// The word at the cursor, or else the next one in the line, or else whatever
+/// is not blank there.
+fn wordAtCursor(ed: *const Editor) ?[]const u8 {
+    const text = ed.text.items;
+    const line_end = ed.lineEnd(ed.cursor);
+    var start = ed.cursor;
+    while (start < line_end and !isWordChar(text[start])) start += 1;
+    if (start < line_end) {
+        var end = start;
+        while (end < line_end and isWordChar(text[end])) end += 1;
+        return text[ed.wordStart(start)..end];
+    }
+    const rest = mem.trimStart(u8, text[ed.cursor..line_end], " \t");
+    if (rest.len == 0) return null;
+    return rest[0 .. mem.findAny(u8, rest, " \t") orelse rest.len];
+}
+
+/// Lines with `word`, or with whatever the user types if that is null.
+fn pickSearch(ed: *Editor, word: ?[]const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.currentPath(ed.io, &buf) catch |err|
+        return ed.say("Cannot search here: {t}", .{err});
+    var strings: std.heap.ArenaAllocator = .init(ed.gpa);
+    errdefer strings.deinit();
+    const a = strings.allocator();
+    const dir = try a.dupe(u8, buf[0..n]);
+    const search: Picker.Search = .{
+        .live = word == null,
+        .word = try a.dupe(u8, word orelse ""),
+        .title = if (word) |w| try std.fmt.allocPrint(a, "Find Word ({s})", .{w}) else "Live Grep",
+        .dir = dir,
+        .current_path = if (ed.path) |path| try std.fs.path.resolve(a, &.{ dir, path }) else "",
+        .current_text = ed.text.items,
+        .strings = strings,
+        .results = .init(ed.gpa),
+    };
+    ed.picker = try .initSearch(ed.gpa, ed.io, search);
+    ed.mode = .picker;
+}
+
+pub fn closePicker(ed: *Editor) void {
+    ed.picker.?.deinit();
+    ed.picker = null;
+    ed.mode = .normal;
+}
+
 fn pickerKey(ed: *Editor, k: Key) !void {
     const picker = &ed.picker.?;
     const result = try picker.feed(k);
     if (result == .open) return;
-    defer {
-        picker.deinit();
-        ed.picker = null;
-        ed.mode = .normal;
-    }
+    defer ed.closePicker();
     if (result != .accept) return;
     const item = picker.selectedItem().?;
     switch (picker.source) {
@@ -335,6 +383,7 @@ fn pickerKey(ed: *Editor, k: Key) !void {
             _ = try ed.jumpToFile(full);
         },
         .locations => |l| try ed.goTo(l.list[item]),
+        .grep => |g| try ed.goTo(g.list.items[item]),
         .symbols => |s| {
             try ed.pushJump();
             ed.placeCursor(s.offsets[item]);
@@ -1227,6 +1276,8 @@ fn normalKey(ed: *Editor, k: Key) !void {
             for (0..n) |_| for (ed.last_change.items) |key| try ed.feed(key);
         },
 
+        ctrl('g') => try ed.pickWord(),
+        'L' => try ed.pickSearch(null),
         ctrl('o') => try ed.travel(true),
         '\t' => try ed.travel(false), // the same key as Ctrl-I
         ctrl('d') => ed.scroll(@max(ed.height / 2, 1), true),
@@ -2049,4 +2100,27 @@ test "buffers" {
 fn previewOf(ed: *Editor, query: []const u8) !Picker.Preview {
     for (query) |k| try ed.feed(k);
     return ed.picker.?.preview();
+}
+
+test "word at cursor" {
+    const gpa = std.testing.allocator;
+    var ed: Editor = .init(gpa, std.testing.io);
+    defer ed.deinit();
+    try ed.text.appendSlice(gpa, "a_1  (foo.bar) +- *\n\n");
+    for ([_]struct { usize, ?[]const u8 }{
+        .{ 1, "a_1" },
+        .{ 3, "foo" },
+        .{ 8, "foo" },
+        .{ 9, "bar" },
+        .{ 14, "+-" },
+        .{ 18, "*" },
+        .{ 19, null },
+        .{ 20, null },
+    }) |case| {
+        ed.cursor = case[0];
+        const word = ed.wordAtCursor();
+        if (case[1]) |expected| {
+            try std.testing.expectEqualStrings(expected, word.?);
+        } else try std.testing.expectEqual(null, word);
+    }
 }

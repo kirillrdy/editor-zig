@@ -3,6 +3,7 @@ const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
 const Editor = @import("Editor.zig");
+const Grep = @import("Grep.zig");
 const Lsp = @import("Lsp.zig");
 const display = @import("display.zig");
 const input = @import("input.zig");
@@ -46,6 +47,9 @@ pub fn main(init: std.process.Init) !u8 {
     var lsp: Lsp = .init(gpa, io);
     defer lsp.deinit();
 
+    var grep: Grep = .init(gpa, io);
+    defer grep.deinit();
+
     var frame: std.ArrayList(u8) = .empty;
     defer frame.deinit(gpa);
     var buf: [4096]u8 = undefined;
@@ -61,27 +65,29 @@ pub fn main(init: std.process.Init) !u8 {
         }
         if (ed.quit) return 0;
         try lsp.update(&ed);
+        try grep.update(&ed);
         std.mem.copyForwards(u8, &buf, buf[used..len]);
         len -= used;
 
         if (len > 0) {
             // An unfinished sequence: if nothing follows soon, it was the
             // escape key itself (or a stray byte).
-            if (!(try wait(30, null)).input) {
+            if (!(try wait(30, null, null)).input) {
                 if (buf[0] == 0x1b) try ed.feed(input.esc);
                 len -= 1;
                 std.mem.copyForwards(u8, &buf, buf[1..][0..len]);
                 continue;
             }
         } else {
-            if (!(try wait(0, null)).input) {
+            if (!(try wait(0, null, null)).input) {
                 const size = windowSize();
                 frame.clearRetainingCapacity();
                 try display.render(&ed, &frame, gpa, size.row, size.col);
                 try Io.File.stdout().writeStreamingAll(io, frame.items);
                 // A window resize interrupts the wait; loop around to redraw.
-                const ready = try wait(-1, &lsp);
+                const ready = try wait(-1, &lsp, &grep);
                 if (ready.server) try lsp.receive(&ed);
+                if (ready.search) try grep.receive(&ed);
                 if (!ready.input) continue;
             }
         }
@@ -92,14 +98,15 @@ pub fn main(init: std.process.Init) !u8 {
     }
 }
 
-const Ready = struct { input: bool = false, server: bool = false };
+const Ready = struct { input: bool = false, server: bool = false, search: bool = false };
 
-/// Wait for keys, and for the language server if there is one. Neither is
+/// Wait for keys, the language server, and a search if one runs. None is
 /// ready on timeout, or when interrupted by a signal.
-fn wait(timeout_ms: i32, lsp: ?*const Lsp) !Ready {
-    var fds: [3]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+fn wait(timeout_ms: i32, lsp: ?*const Lsp, grep: ?*const Grep) !Ready {
+    var fds: [4]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = .{ .fd = stdin, .events = posix.POLL.IN, .revents = 0 };
     if (lsp) |l| fds[1..3].* = l.pollFds();
+    if (grep) |g| fds[3] = g.pollFd();
     // Not posix.poll, because that hides the interruption by SIGWINCH.
     const rc = posix.system.poll(&fds, fds.len, timeout_ms);
     return switch (posix.errno(rc)) {
@@ -107,6 +114,7 @@ fn wait(timeout_ms: i32, lsp: ?*const Lsp) !Ready {
             .input = fds[0].revents != 0,
             // Room for more output needs no action: update() writes it.
             .server = fds[1].revents != 0,
+            .search = fds[3].revents != 0,
         },
         .INTR => .{},
         else => error.PollFailed,
@@ -166,6 +174,7 @@ test {
     _ = Editor;
     _ = display;
     _ = input;
+    _ = Grep;
     _ = Lsp;
     _ = @import("Completion.zig");
     _ = @import("Diagnostics.zig");

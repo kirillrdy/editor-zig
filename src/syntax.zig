@@ -1,10 +1,11 @@
-//! Syntax highlighting for Zig, using the tokenizer from the standard library.
-//! No Zig token spans lines, so every line can be highlighted on its own.
+//! Syntax highlighting. For Zig this uses the tokenizer from the standard
+//! library; for Nix see nix.zig.
 //! Categories follow nvim-treesitter, colors the kanagawa theme.
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Tag = std.zig.Token.Tag;
+const Nix = @import("nix.zig");
 
 /// Longer lines are generated data, not worth the time on every redraw.
 const max_line = 20_000;
@@ -57,12 +58,23 @@ pub const Style = enum {
     }
 };
 
-pub fn isZig(path: []const u8) bool {
-    return mem.endsWith(u8, path, ".zig") or mem.endsWith(u8, path, ".zon");
-}
+pub const Language = enum {
+    none,
+    zig,
+    nix,
 
-/// Holds buffers that are reused from line to line.
+    pub fn of(path: []const u8) Language {
+        if (mem.endsWith(u8, path, ".zig") or mem.endsWith(u8, path, ".zon")) return .zig;
+        if (mem.endsWith(u8, path, ".nix")) return .nix;
+        return .none;
+    }
+};
+
+/// Highlights line by line, from the start of the text. Holds buffers that are
+/// reused.
 pub const Highlighter = struct {
+    language: Language,
+    nix: Nix = .{},
     source: std.ArrayList(u8) = .empty,
     styles: std.ArrayList(Style) = .empty,
 
@@ -71,9 +83,26 @@ pub const Highlighter = struct {
         h.styles.deinit(gpa);
     }
 
+    /// Pass over lines that are not shown, but matter for the ones below.
+    pub fn skip(h: *Highlighter, gpa: Allocator, lines: []const u8) Allocator.Error!void {
+        // No Zig token spans lines, so every line can be highlighted on its own.
+        if (h.language != .nix) return;
+        var it = mem.splitScalar(u8, lines, '\n');
+        while (it.next()) |line| _ = try h.run(gpa, line);
+    }
+
     /// The style of each byte of `line`, valid until the next call. Empty if
     /// the line is not highlighted.
     pub fn run(h: *Highlighter, gpa: Allocator, line: []const u8) Allocator.Error![]const Style {
+        switch (h.language) {
+            .none => return &.{},
+            .zig => {},
+            .nix => {
+                try h.styles.resize(gpa, line.len);
+                h.nix.highlight(line, h.styles.items);
+                return if (line.len > max_line) &.{} else h.styles.items;
+            },
+        }
         if (line.len > max_line) return &.{};
         // The tokenizer wants a terminating zero.
         const code = mem.trimEnd(u8, line, "\r");
@@ -172,9 +201,13 @@ fn markEscapes(text: []const u8, styles: []Style) void {
 /// `expected` has one letter per byte of `line`: the start of the style's
 /// name, with capitals for the less common ones, and a space for `.none`.
 fn expectStyles(line: []const u8, expected: []const u8) !void {
+    var h: Highlighter = .{ .language = .zig };
+    defer h.deinit(std.testing.allocator);
+    try expectNextStyles(&h, line, expected);
+}
+
+fn expectNextStyles(h: *Highlighter, line: []const u8, expected: []const u8) !void {
     const gpa = std.testing.allocator;
-    var h: Highlighter = .{};
-    defer h.deinit(gpa);
     var actual: std.ArrayList(u8) = .empty;
     defer actual.deinit(gpa);
     for (try h.run(gpa, line)) |style| try actual.append(gpa, switch (style) {
@@ -223,17 +256,60 @@ test "styles" {
     try expectStyles("", "");
 }
 
-test "any bytes are safe" {
+fn expectNix(lines: []const [2][]const u8) !void {
+    var h: Highlighter = .{ .language = .nix };
+    defer h.deinit(std.testing.allocator);
+    for (lines) |line| try expectNextStyles(&h, line[0], line[1]);
+}
+
+test "nix styles" {
+    try expectNix(&.{
+        .{ "{ pkgs, ... }: # c", "p     p ppp pp ccc" },
+        .{ "let a.b-c = 1; in", "kkk mpmmm o np kk" },
+        .{ "a == b.c or null", "  oo  pm OO bbbb" },
+        .{ "map = import ./a.nix;", "mmm o iiiiii sssssssp" },
+        .{ "f <nixpkgs> // ~/b", "  sssssssss oo sss" },
+        .{ "a / 2 https://x.y/?z;", "  o n ssssssssssssssp" },
+        .{ "./a/${b}/c", "sssspp pss" },
+        .{ "x.\"y z\".w = true;", "mpssssspm o BBBBp" },
+        .{ "builtins.throw", "bbbbbbbbpXXXXX" },
+    });
+    // Strings and comments over several lines, and code in strings.
+    try expectNix(&.{
+        .{ "a = ''", "m o ss" },
+        .{ "  # \"x\" ${", "sssssssspp" },
+        .{ "{ b = \"$${}\\n\"; }.b}s", "p m o sssssEEsp ppmps" },
+        .{ "''${a} ''' ''\\n $a", "EEEssssEEEsEEEEsss" },
+        .{ "'' /* c", "ss cccc" },
+        .{ "", "" },
+        .{ "\" */ 1", "cccc n" },
+    });
+}
+
+test "skipped lines count" {
     const gpa = std.testing.allocator;
-    var h: Highlighter = .{};
+    var h: Highlighter = .{ .language = .nix };
+    defer h.deinit(gpa);
+    try h.skip(gpa, "a = ''\n\n");
+    try expectNextStyles(&h, "in", "ss");
+}
+
+test "any bytes are safe" {
+    for ([_]Language{ .none, .zig, .nix }) |language| try fuzz(language);
+}
+
+fn fuzz(language: Language) !void {
+    const gpa = std.testing.allocator;
+    var h: Highlighter = .{ .language = language };
     defer h.deinit(gpa);
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
-    const alphabet = "ab_AZ09 \t\r\"'\\/@.x{}u()|=\x00\x01\xff\xc3";
+    const alphabet = "ab_AZ09 \t\r\"'\\/@.x{}u()|=$*#<>~:\x00\x01\xff\xc3";
     var line: [40]u8 = undefined;
     for (0..20_000) |_| {
         const len = random.uintAtMost(usize, line.len);
         for (line[0..len]) |*c| c.* = alphabet[random.uintLessThan(usize, alphabet.len)];
-        try std.testing.expectEqual(len, (try h.run(gpa, line[0..len])).len);
+        const styles = try h.run(gpa, line[0..len]);
+        try std.testing.expectEqual(if (language == .none) 0 else len, styles.len);
     }
 }

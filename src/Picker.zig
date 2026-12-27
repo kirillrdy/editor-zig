@@ -62,7 +62,7 @@ pub const Source = union(enum) {
     problems: struct {
         /// Like for symbols.
         text: []const u8,
-        is_zig: bool,
+        language: syntax.Language,
         list: []Problem,
     },
     locations: Locations,
@@ -188,7 +188,7 @@ pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
 
 /// Lists errors and warnings in `text`, which must stay unchanged while the
 /// picker exists. `found` must be in order of position.
-pub fn initProblems(gpa: Allocator, io: Io, text: []const u8, is_zig: bool, found: []const Diagnostics.Item) !Picker {
+pub fn initProblems(gpa: Allocator, io: Io, text: []const u8, language: syntax.Language, found: []const Diagnostics.Item) !Picker {
     const sorted = try gpa.dupe(Diagnostics.Item, found);
     defer gpa.free(sorted);
     mem.sort(Diagnostics.Item, sorted, {}, moreSevere);
@@ -215,7 +215,7 @@ pub fn initProblems(gpa: Allocator, io: Io, text: []const u8, is_zig: bool, foun
     }
     const owned = try listing.toOwnedSlice(gpa);
     errdefer gpa.free(owned);
-    return initListing(gpa, io, .{ .problems = .{ .text = text, .is_zig = is_zig, .list = list } }, owned);
+    return initListing(gpa, io, .{ .problems = .{ .text = text, .language = language, .list = list } }, owned);
 }
 
 fn moreSevere(_: void, a: Diagnostics.Item, b: Diagnostics.Item) bool {
@@ -463,7 +463,7 @@ pub const Preview = struct {
     text: []const u8,
     /// Line of `text` to point out.
     line: ?usize = null,
-    is_zig: bool,
+    language: syntax.Language,
 };
 
 /// The start of the selected file, or the text around the selected symbol.
@@ -471,12 +471,12 @@ pub fn preview(p: *Picker) !Preview {
     const item = p.selectedItem();
     const changed = item != p.preview_item;
     p.preview_item = item;
-    var result: Preview = .{ .text = "", .is_zig = true };
+    var result: Preview = .{ .text = "", .language = .zig };
     if (item) |i| switch (p.source) {
         .files => {
             if (changed) try p.loadFile(p.source.files, p.items.items[i], max_preview);
             result.text = p.preview_text.items;
-            result.is_zig = syntax.isZig(p.items.items[i]);
+            result.language = .of(p.items.items[i]);
             if (changed) p.preview_top = 0;
         },
         .symbols => |s| {
@@ -488,7 +488,7 @@ pub fn preview(p: *Picker) !Preview {
         .problems => |s| {
             result.text = s.text;
             result.line = s.list[i].line;
-            result.is_zig = s.is_zig;
+            result.language = s.language;
             if (changed) p.preview_top = s.list[i].line -| p.preview_height / 2;
         },
         .locations => |l| try p.previewLocation(&result, l.list[i], l.current_path, l.current_text, changed),
@@ -511,7 +511,7 @@ fn previewLocation(
         break :text p.preview_text.items;
     };
     result.line = location.line;
-    result.is_zig = syntax.isZig(location.path);
+    result.language = .of(location.path);
     if (changed) p.preview_top = location.line -| p.preview_height / 2;
 }
 
@@ -581,7 +581,7 @@ test "locations" {
 
 test "problems" {
     const text = "one\ntwo three\n";
-    var p: Picker = try .initProblems(std.testing.allocator, std.testing.io, text, false, &.{
+    var p: Picker = try .initProblems(std.testing.allocator, std.testing.io, text, .none, &.{
         .{ .start = 0, .end = 3, .severity = .warning, .message = "unused" },
         .{ .start = 4, .end = 4, .severity = .hint, .message = "\n" },
         .{ .start = 8, .end = 9, .severity = .@"error", .message = "bad\nthing\x00" },

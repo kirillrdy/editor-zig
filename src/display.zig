@@ -134,8 +134,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
 
     try out.appendSlice(gpa, "\x1b[?25l\x1b[H");
 
-    const highlight = syntax.isZig(ed.path orelse "");
-    var highlighter: syntax.Highlighter = .{};
+    var highlighter: syntax.Highlighter = .{ .language = .of(ed.path orelse "") };
     defer highlighter.deinit(gpa);
 
     // The message for the cursor line, if there was no room for it there.
@@ -143,6 +142,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
 
     var start: ?usize = line_start;
     for (ed.top..line) |_| start = ed.lineStart(start.? - 1);
+    if (start.? > 0) try highlighter.skip(gpa, text[0 .. start.? - 1]);
     for (ed.top..ed.top + height) |row| {
         if (start) |s| {
             const end = ed.lineEnd(s);
@@ -161,7 +161,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
                 try out.print(gpa, "{d: >[1]} ", .{ number, numbers - 1 });
                 if (row != line) try out.appendSlice(gpa, "\x1b[m");
             }
-            const styles = if (highlight) try highlighter.run(gpa, text[s..end]) else &.{};
+            const styles = try highlighter.run(gpa, text[s..end]);
             var buf: [16]Range = undefined;
             const underlined = underlines(diagnostics, text, s, end, &buf);
             try drawStyled(out, gpa, text[s..end], styles, underlined, ed.left, text_cols);
@@ -346,19 +346,19 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
         p.preview_height = height -| 2;
         const preview = try p.preview();
         var lines = mem.splitScalar(u8, preview.text, '\n');
-        for (0..p.preview_top) |_| _ = lines.next();
-        var highlighter: syntax.Highlighter = .{};
+        var highlighter: syntax.Highlighter = .{ .language = preview.language };
         defer highlighter.deinit(gpa);
+        for (0..p.preview_top) |_| try highlighter.skip(gpa, lines.next() orelse break);
         for (0..height -| 2) |i| {
             try moveTo(out, gpa, row + 1 + i, box.col + 1);
             const text = lines.next() orelse "";
+            const styles = try highlighter.run(gpa, text);
             if (preview.line == p.preview_top + i) {
                 try out.appendSlice(gpa, "\x1b[7m");
                 try drawPadded(out, gpa, text, preview_width - 2);
                 try out.appendSlice(gpa, "\x1b[m");
                 continue;
             }
-            const styles = if (preview.is_zig) try highlighter.run(gpa, text) else &.{};
             try drawStyled(out, gpa, text, styles, &.{}, 0, preview_width - 2);
             try out.appendNTimes(gpa, ' ', (preview_width - 2) -| textWidth(text));
         }

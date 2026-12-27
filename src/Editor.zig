@@ -7,6 +7,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 const display = @import("display.zig");
+const format = @import("format.zig");
 const input = @import("input.zig");
 const Completion = @import("Completion.zig");
 const Diagnostics = @import("Diagnostics.zig");
@@ -258,8 +259,8 @@ fn pickSymbol(ed: *Editor) !void {
 fn pickProblem(ed: *Editor) !void {
     const items = if (ed.diagnostics) |d| d.items else &.{};
     if (items.len == 0) return ed.say("No diagnostics found", .{});
-    const is_zig = syntax.isZig(ed.path orelse "");
-    ed.picker = try .initProblems(ed.gpa, ed.io, ed.text.items, is_zig, items);
+    const language: syntax.Language = .of(ed.path orelse "");
+    ed.picker = try .initProblems(ed.gpa, ed.io, ed.text.items, language, items);
     ed.mode = .picker;
 }
 
@@ -589,11 +590,15 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
             return false;
         }
     }
+    // A copy under another name is written as it is.
+    const problem = if (is_current or ed.path == null) try ed.formatText(path) else null;
+    defer if (problem) |p| ed.gpa.free(p);
     ed.writeTo(path, force) catch |err| {
         try ed.say("Cannot write \"{s}\": {t}", .{ path, err });
         return false;
     };
     try ed.say("\"{s}\" {d} lines written", .{ path, ed.lineCount() });
+    if (problem) |p| try ed.message.print(ed.gpa, ", not formatted: {s}", .{p});
 
     if (ed.path == null) ed.path = try ed.gpa.dupe(u8, path);
     if (mem.eql(u8, path, ed.path.?)) {
@@ -601,6 +606,36 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
         ed.save_count += 1;
     }
     return true;
+}
+
+/// Format the text, as one change that can be undone. If that is not possible,
+/// leaves it alone and returns why, owned by the caller.
+fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
+    const gpa = ed.gpa;
+    const old = ed.text.items;
+    const result = try format.run(gpa, ed.io, path, old) orelse return null;
+    const formatted = switch (result) {
+        .problem => |problem| return problem,
+        .text => |text| text,
+    };
+    defer gpa.free(formatted);
+    ed.final_newline = mem.endsWith(u8, formatted, "\n");
+    const new = formatted[0 .. formatted.len - @intFromBool(ed.final_newline)];
+    if (mem.eql(u8, old, new)) return null;
+
+    const cursor = format.mapOffset(old, new, ed.cursor);
+    // Replace only what is different.
+    const start = mem.findDiff(u8, old, new).?;
+    var same: usize = 0;
+    while (same < @min(old.len, new.len) - start and
+        old[old.len - 1 - same] == new[new.len - 1 - same]) same += 1;
+    ed.group_open = false;
+    ed.repeatable = false;
+    try ed.replace(start, old.len - same - start, new[start .. new.len - same]);
+    ed.group_open = false;
+    ed.cursor = cursor;
+    ed.clampCursor();
+    return null;
 }
 
 // ---------------------------------------------------------------- edits and undo
@@ -1364,7 +1399,7 @@ fn alignCloser(ed: *Editor) !void {
 }
 
 fn isZig(ed: *const Editor) bool {
-    return syntax.isZig(ed.path orelse "");
+    return syntax.Language.of(ed.path orelse "") == .zig;
 }
 
 fn isOpener(c: u8) bool {
@@ -1391,7 +1426,7 @@ fn indentation(ed: *Editor, start: usize, end: usize, deeper: bool) ![]u8 {
 /// bracket. A comment after it does not matter.
 fn endsWithOpener(ed: *Editor, start: usize, end: usize) !bool {
     if (!ed.isZig()) return false;
-    var highlighter: syntax.Highlighter = .{};
+    var highlighter: syntax.Highlighter = .{ .language = .zig };
     defer highlighter.deinit(ed.gpa);
     const line = ed.text.items[start..end];
     const styles = try highlighter.run(ed.gpa, line);
@@ -1407,7 +1442,7 @@ fn endsWithOpener(ed: *Editor, start: usize, end: usize) !bool {
 /// Copy of the indentation of the line with the innermost bracket that is
 /// still open at `pos`. Null if there is none.
 fn openerIndentation(ed: *Editor, pos: usize) !?[]u8 {
-    var highlighter: syntax.Highlighter = .{};
+    var highlighter: syntax.Highlighter = .{ .language = .zig };
     defer highlighter.deinit(ed.gpa);
     var depth: usize = 0;
     var end = pos;
@@ -2126,4 +2161,46 @@ test "word at cursor" {
             try std.testing.expectEqualStrings(expected, word.?);
         } else try std.testing.expectEqual(null, word);
     }
+}
+
+test "saving formats" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(gpa, &.{ dir, "a.zig" });
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a=1;\nfn f() void {\na( b );\n}" });
+
+    var ed: Editor = .init(gpa, io);
+    defer ed.deinit();
+    try ed.open(path);
+    for ("xujj0fb:w\r") |k| try ed.feed(k);
+    const formatted = "const a = 1;\nfn f() void {\n    a(b);\n}\n";
+    try expectFile(tmp.dir, "a.zig", formatted);
+    try std.testing.expect(!ed.modified());
+    try std.testing.expectEqual('b', ed.text.items[ed.cursor]);
+
+    // It is one change, and not one that `.` repeats.
+    try ed.feed('u');
+    try std.testing.expect(mem.startsWith(u8, ed.text.items, "const a=1;"));
+    try ed.feed(ctrl('r'));
+    try std.testing.expect(!ed.modified());
+    try ed.feed('.');
+    try std.testing.expect(ed.modified());
+    try ed.feed('u');
+
+    // Broken code is saved anyway.
+    for ("ggdwx:w\r") |k| try ed.feed(k);
+    try expectFile(tmp.dir, "a.zig", " = 1;\nfn f() void {\n    a(b);\n}\n");
+    try std.testing.expect(mem.find(u8, ed.message.items, "written, not formatted: 1:") != null);
+    try std.testing.expect(!ed.modified());
+}
+
+fn expectFile(dir: Io.Dir, name: []const u8, expected: []const u8) !void {
+    const actual = try dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
 }

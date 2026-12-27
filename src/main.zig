@@ -213,6 +213,7 @@ test {
     _ = @import("Diagnostics.zig");
     _ = @import("Picker.zig");
     _ = @import("fzy.zig");
+    _ = @import("format.zig");
     _ = @import("syntax.zig");
     _ = @import("symbols.zig");
 }

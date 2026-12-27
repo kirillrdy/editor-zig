@@ -1187,7 +1187,7 @@ fn completionKey(ed: *Editor, k: Key) !bool {
         input.down, ctrl('n') => c.move(true),
         input.up, ctrl('p') => c.move(false),
         ctrl('e') => ed.closeCompletion(),
-        input.enter, ctrl('y') => {
+        input.enter, '\t', ctrl('y') => {
             try ed.acceptCompletion();
             return true;
         },
@@ -1552,6 +1552,13 @@ test "completion menu" {
     try ed.feed(input.enter);
     for (" \x1b.") |k| try ed.feed(k);
     try std.testing.expectEqualStrings("printprint  ", ed.text.items);
+
+    // Tab accepts too, but is a plain tab without a menu.
+    for ("opr") |k| try ed.feed(k);
+    try ed.showCompletion(try .initTest(labels, ed.wordStart(ed.cursor)));
+    for ("\t\t") |k| try ed.feed(k);
+    try std.testing.expect(mem.endsWith(u8, ed.text.items, "\nprint\t"));
+    for ("\x1bu") |k| try ed.feed(k);
 
     // Late and unwanted answers are dropped, and other keys close the menu.
     try ed.showCompletion(try .initTest(labels, 0));

@@ -1,5 +1,3 @@
-//! The characters in the window. display.zig draws for terminals, so this
-//! understands the few escape sequences that it uses.
 const Grid = @This();
 
 const std = @import("std");
@@ -10,11 +8,8 @@ const display = @import("../display.zig");
 cells: []Cell = &.{},
 rows: usize = 0,
 cols: usize = 0,
-/// Where the cursor is, counting from 0. The column is `cols` after a
-/// character in the last one.
 x: usize = 0,
 y: usize = 0,
-/// The cursor is a line between characters.
 bar: bool = false,
 style: Style = .{},
 inverse: bool = false,
@@ -28,10 +23,8 @@ pub const Style = packed struct(u30) {
     underline: bool = false,
 };
 
-/// Without padding, so that cells can be compared quickly.
 pub const Cell = packed struct(u128) {
     cp: u21 = ' ',
-    /// Combine with `cp`; 0 for none.
     marks: u42 = 0,
     width: enum(u2) { narrow, wide, tail } = .narrow,
     style: Style = .{},
@@ -60,14 +53,12 @@ pub fn row(g: *const Grid, y: usize) []Cell {
     return g.cells[y * g.cols ..][0..g.cols];
 }
 
-/// Take over what display.render made.
 pub fn draw(g: *Grid, frame: []const u8) void {
     g.style = .{};
     g.inverse = false;
     var i: usize = 0;
     while (i < frame.len) switch (frame[i]) {
         0x1b => {
-            // ESC [ parameters final
             const start = @min(i + 2, frame.len);
             var end = start;
             while (end < frame.len and frame[end] < 0x40) end += 1;
@@ -102,7 +93,6 @@ fn put(g: *Grid, cp: u21, width: usize) void {
         return;
     }
     if (g.x + width > g.cols) return;
-    // Half of a wide character cannot stay.
     if (line[g.x].width == .tail) line[g.x - 1] = .{ .style = line[g.x - 1].style, .inverse = line[g.x - 1].inverse };
     const next = g.x + width;
     if (next < g.cols and line[next].width == .tail) line[next] = .{ .style = line[next].style, .inverse = line[next].inverse };
@@ -149,7 +139,6 @@ fn sequence(g: *Grid, text: []const u8, final: u8) void {
                     g.style.rgb = 0;
                 },
                 38 => {
-                    // 38;2;R;G;B
                     if (i + 4 >= count) return;
                     g.style.fg = .rgb;
                     g.style.rgb = @truncate(params[i + 2] << 16 | params[i + 3] << 8 | params[i + 4]);
@@ -162,7 +151,7 @@ fn sequence(g: *Grid, text: []const u8, final: u8) void {
                 else => {},
             };
         },
-        else => {}, // showing and hiding the cursor
+        else => {},
     }
 }
 
@@ -194,7 +183,6 @@ test "sequences" {
     try std.testing.expectEqual(Style{}, line[1].style);
     try std.testing.expect(line[2].inverse and !line[3].inverse);
 
-    // Writing over half of a wide character.
     g.draw("\x1b[3;2H.\x1b[1;5H漢\x1b[2;3H\x1b[6 q");
     try expectRow(&g, 2, " .e\u{301}   ");
     try expectRow(&g, 0, "abcd漢");

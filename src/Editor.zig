@@ -1,5 +1,3 @@
-//! The editor state: text, cursor, modes, undo history and key handling.
-//! Knows nothing about the terminal, so it can be tested by feeding it keys.
 const Editor = @This();
 
 const std = @import("std");
@@ -21,79 +19,52 @@ const max_count = 99_999;
 gpa: Allocator,
 io: Io,
 
-/// The whole file, with '\n' between lines and no newline after the last one.
 text: std.ArrayList(u8) = .empty,
-/// Byte offset into `text`, always at the start of a character.
 cursor: usize = 0,
-/// Column that j and k try to stay in.
 goal_col: usize = 0,
 keep_goal: bool = false,
 
 path: ?[]u8 = null,
-/// Whether to write a newline after the last line.
 final_newline: bool = true,
-/// The file was loaded with no bytes at all, as opposed to one empty line.
 loaded_empty: bool = true,
 
 mode: Mode = .normal,
-/// The line was just started, and holds nothing but automatic indentation.
 only_indent: bool = false,
-/// Between paste_start and paste_end, when keys collect in `paste`.
 pasting: bool = false,
 paste: std.ArrayList(u8) = .empty,
 message: std.ArrayList(u8) = .empty,
 quit: bool = false,
 
-/// Scroll position (line and column), and text height; managed by display.zig.
 top: usize = 0,
 left: usize = 0,
 height: usize = 22,
 
-/// Goes up with every change to the text, so that others can tell.
 edit_count: usize = 0,
 
-/// The completion menu, if open. Only in insert mode.
 completion: ?Completion = null,
-/// Tells Lsp.zig to ask for completions at the cursor.
 completion_wanted: bool = false,
-/// Start of the word that completions were asked for, until they arrive.
 completion_word: ?usize = null,
-/// Characters that open the menu; set by Lsp.zig.
 completion_triggers: []const u8 = "",
 
-/// Errors and warnings to show; set by Lsp.zig.
 diagnostics: ?Diagnostics = null,
-/// Newer ones that arrived in insert mode. They are held back until it ends,
-/// because half-typed code is full of errors.
 new_diagnostics: ?Diagnostics = null,
-/// Goes up whenever the file is saved.
 save_count: usize = 0,
 
-/// Tells Lsp.zig to look something up about the name at the cursor.
 lookup_wanted: ?Lookup = null,
 
-/// Places that were jumped away from, for Ctrl-O and Ctrl-I.
 jumps: std.ArrayList(Jump) = .empty,
-/// Which of `jumps` we are at; the end of the list if not on the way back.
 jump_index: usize = 0,
 
-/// Files that were opened, in that order, with the cursor position they were
-/// left at. The current one is only added when it is left, or when needed.
 buffers: std.ArrayList(Picker.Location) = .empty,
-/// Which of `buffers` was open before the current one.
 alternate: ?usize = null,
 
-/// Command line: `prompt` is ':' or '/'.
 prompt: u8 = ':',
 cmd: std.ArrayList(u8) = .empty,
 search: std.ArrayList(u8) = .empty,
-/// Whether `search` only matches whole words (set by `*`).
 search_word: bool = false,
 
-/// Set exactly while the mode is `.picker`.
 picker: ?Picker = null,
 
-/// Partially typed normal mode command: [op_count] op [count] prefix.
 op: Key = 0,
 op_count: usize = 0,
 count: usize = 0,
@@ -101,17 +72,14 @@ prefix: Key = 0,
 
 register: std.ArrayList(u8) = .empty,
 register_linewise: bool = false,
-/// Goes up whenever something is copied, so that others can tell.
 copy_count: usize = 0,
 
 undo_stack: std.ArrayList(Group) = .empty,
 redo_stack: std.ArrayList(Group) = .empty,
-/// Whether new edits join the last undo group.
 group_open: bool = false,
 next_id: usize = 1,
 saved_id: usize = 0,
 
-/// Keys of the current command, and of the last one that changed the text.
 recording: std.ArrayList(Key) = .empty,
 last_change: std.ArrayList(Key) = .empty,
 recording_id: usize = 0,
@@ -123,10 +91,8 @@ pub const Lookup = enum { definition, references, implementation };
 pub const Mode = enum { normal, insert, command, picker };
 
 const Jump = struct {
-    /// Null for text without a file name.
     path: ?[]u8,
     line: usize,
-    /// In bytes from the start of the line.
     offset: usize,
 };
 
@@ -136,7 +102,6 @@ const Edit = struct {
     inserted: std.ArrayList(u8),
 };
 
-/// Edits that are undone together.
 const Group = struct {
     id: usize,
     cursor: usize,
@@ -189,10 +154,6 @@ pub fn say(ed: *Editor, comptime fmt: []const u8, args: anytype) !void {
     try ed.message.print(ed.gpa, fmt, args);
 }
 
-// ---------------------------------------------------------------- files
-
-/// Replace the current file with the one at `path`, dropping its undo
-/// history. A missing file is fine. On error nothing changes.
 pub fn open(ed: *Editor, path: []const u8) !void {
     const gpa = ed.gpa;
     const bytes = try ed.load(path);
@@ -225,7 +186,6 @@ pub fn open(ed: *Editor, path: []const u8) !void {
     try ed.say("\"{s}\" {d} lines", .{ path, ed.lineCount() });
 }
 
-/// Null if the file does not exist.
 fn load(ed: *Editor, path: []const u8) !?[]u8 {
     const cwd = Io.Dir.cwd();
     const stat = cwd.statFile(ed.io, path, .{}) catch |err| switch (err) {
@@ -236,7 +196,6 @@ fn load(ed: *Editor, path: []const u8) !?[]u8 {
     return try cwd.readFileAlloc(ed.io, path, ed.gpa, .unlimited);
 }
 
-/// <Space>f: pick one of the files tracked by git.
 fn pickFile(ed: *Editor) !void {
     ed.picker = Picker.initFiles(ed.gpa, ed.io) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -246,7 +205,6 @@ fn pickFile(ed: *Editor) !void {
     ed.mode = .picker;
 }
 
-/// <Space>s: pick one of the declarations in the text.
 fn pickSymbol(ed: *Editor) !void {
     if (!mem.endsWith(u8, ed.path orelse "", ".zig"))
         return ed.say("Symbols are only available for Zig files", .{});
@@ -257,7 +215,6 @@ fn pickSymbol(ed: *Editor) !void {
     ed.mode = .picker;
 }
 
-/// <Space>d: pick one of the errors and warnings in the text.
 fn pickProblem(ed: *Editor) !void {
     const items = if (ed.diagnostics) |d| d.items else &.{};
     if (items.len == 0) return ed.say("No diagnostics found", .{});
@@ -266,8 +223,6 @@ fn pickProblem(ed: *Editor) !void {
     ed.mode = .picker;
 }
 
-/// Put the current file and position in `buffers`. Returns its index, or null
-/// for text without a file name.
 fn rememberBuffer(ed: *Editor) !?usize {
     const path = ed.path orelse return null;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -290,7 +245,6 @@ fn rememberBuffer(ed: *Editor) !?usize {
     return ed.buffers.items.len - 1;
 }
 
-/// <Space>b: pick one of the files that were opened.
 fn pickBuffer(ed: *Editor) !void {
     const current = try ed.rememberBuffer();
     const count = ed.buffers.items.len;
@@ -298,7 +252,6 @@ fn pickBuffer(ed: *Editor) !void {
     var arena: std.heap.ArenaAllocator = .init(ed.gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    // `buffers` changes when the picked file opens.
     const list = try a.dupe(Picker.Location, ed.buffers.items);
     const labels = try a.alloc([]const u8, count);
     for (list, labels, 0..) |*buffer, *label, i| {
@@ -322,14 +275,11 @@ fn pickBuffer(ed: *Editor) !void {
     }, labels);
 }
 
-/// Ctrl-G: pick one of the lines with the word at the cursor.
 fn pickWord(ed: *Editor) !void {
     const word = ed.wordAtCursor() orelse return ed.say("No word under the cursor", .{});
     try ed.pickSearch(word);
 }
 
-/// The word at the cursor, or else the next one in the line, or else whatever
-/// is not blank there.
 fn wordAtCursor(ed: *const Editor) ?[]const u8 {
     const text = ed.text.items;
     const line_end = ed.lineEnd(ed.cursor);
@@ -345,7 +295,6 @@ fn wordAtCursor(ed: *const Editor) ?[]const u8 {
     return rest[0 .. mem.findAny(u8, rest, " \t") orelse rest.len];
 }
 
-/// Lines with `word`, or with whatever the user types if that is null.
 fn pickSearch(ed: *Editor, word: ?[]const u8) !void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.process.currentPath(ed.io, &buf) catch |err|
@@ -400,21 +349,16 @@ fn pickerKey(ed: *Editor, k: Key) !void {
     }
 }
 
-/// Let the user pick one of several places. Takes over `locations` if it
-/// succeeds.
 pub fn pickLocation(ed: *Editor, locations: Picker.Locations, labels: []const []const u8) !void {
     ed.picker = try .initLocations(ed.gpa, ed.io, locations, labels);
     ed.mode = .picker;
 }
 
-/// Jump to a place, in this file or another.
 pub fn goTo(ed: *Editor, location: Picker.Location) !void {
     if (!try ed.jumpToFile(location.path)) return;
     ed.placeCursor(ed.jumpOffset(.{ .path = null, .line = location.line, .offset = location.offset }));
 }
 
-/// Switch to the file with this absolute path, if it is not the current one,
-/// and remember where we were. Returns false, with a message, if that fails.
 pub fn jumpToFile(ed: *Editor, full: []const u8) !bool {
     if (ed.isCurrentFile(full)) {
         try ed.pushJump();
@@ -425,7 +369,6 @@ pub fn jumpToFile(ed: *Editor, full: []const u8) !bool {
     return ed.tryOpen(ed.relativePath(full));
 }
 
-/// The part of an absolute path below the working directory, if it is there.
 pub fn relativePath(ed: *const Editor, full: []const u8) []const u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = std.process.currentPath(ed.io, &buf) catch return full;
@@ -449,7 +392,6 @@ fn tryOpen(ed: *Editor, path: []const u8) !bool {
     return true;
 }
 
-/// Move the cursor, and center its line unless that was in view already.
 pub fn placeCursor(ed: *Editor, pos: usize) void {
     ed.cursor = pos;
     ed.clampCursor();
@@ -458,12 +400,9 @@ pub fn placeCursor(ed: *Editor, pos: usize) void {
     ed.goal_col = ed.column(ed.cursor);
 }
 
-/// Start of a line, counting from 0. The last line if there are fewer.
 pub fn lineOffset(ed: *const Editor, line: usize) usize {
     return ed.linesAway(0, line, .down) orelse 0;
 }
-
-// ---------------------------------------------------------------- jumps
 
 fn addJump(ed: *Editor) !void {
     const start = ed.lineStart(ed.cursor);
@@ -476,7 +415,6 @@ fn addJump(ed: *Editor) !void {
     });
 }
 
-/// Remember the current place before jumping away from it.
 fn pushJump(ed: *Editor) !void {
     while (ed.jumps.items.len > ed.jump_index) {
         if (ed.jumps.pop().?.path) |p| ed.gpa.free(p);
@@ -492,10 +430,8 @@ fn samePath(a: ?[]const u8, b: ?[]const u8) bool {
     return mem.eql(u8, a orelse "", b orelse "");
 }
 
-/// Go to the closest older or newer place that is not where we are.
 fn travel(ed: *Editor, older: bool) !void {
     if (older and ed.jump_index == ed.jumps.items.len) {
-        // So that we can come back here.
         try ed.addJump();
     }
     var i = ed.jump_index;
@@ -518,13 +454,11 @@ fn travel(ed: *Editor, older: bool) !void {
     try ed.say("No {s} place to go to", .{if (older) "older" else "newer"});
 }
 
-/// The text may have changed since, so this can be off, but always valid.
 fn jumpOffset(ed: *const Editor, jump: Jump) usize {
     const start = ed.lineOffset(jump.line);
     const end = @min(start + jump.offset, ed.lineEnd(start));
     var pos = start;
     while (ed.next(pos) <= end and pos < end) pos = ed.next(pos);
-    // As in normal mode, not past the last character.
     return if (pos > start and pos == ed.lineEnd(start)) ed.prev(pos) else pos;
 }
 
@@ -543,13 +477,10 @@ fn lineCount(ed: *Editor) usize {
     return mem.countScalar(u8, ed.text.items, '\n') + 1;
 }
 
-/// Write to a temporary file and rename it into place, so a crash or a full
-/// disk never leaves a half-written file behind.
 fn writeTo(ed: *Editor, path: []const u8, force: bool) !void {
     const cwd = Io.Dir.cwd();
     const io = ed.io;
 
-    // Follow symlinks, so that the link's target is replaced and not the link.
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const real_path = if (cwd.realPathFile(io, path, &buf)) |n| buf[0..n] else |err| switch (err) {
         error.FileNotFound => path,
@@ -561,7 +492,6 @@ fn writeTo(ed: *Editor, path: []const u8, force: bool) !void {
     };
     if (old) |stat| {
         if (stat.kind != .file) return error.NotARegularFile;
-        // Renaming would happily replace a read-only file.
         if (!force) try cwd.access(io, real_path, .{ .write = true });
     }
 
@@ -575,7 +505,6 @@ fn writeTo(ed: *Editor, path: []const u8, force: bool) !void {
     try atomic.replace(io);
 }
 
-/// The :w command. Returns whether the file was written.
 fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
     const is_current = arg.len == 0 or (ed.path != null and mem.eql(u8, arg, ed.path.?));
     const path = if (is_current) ed.path orelse {
@@ -592,7 +521,6 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
             return false;
         }
     }
-    // A copy under another name is written as it is.
     const problem = if (is_current or ed.path == null) try ed.formatText(path) else null;
     defer if (problem) |p| ed.gpa.free(p);
     ed.writeTo(path, force) catch |err| {
@@ -610,8 +538,6 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
     return true;
 }
 
-/// Format the text, as one change that can be undone. If that is not possible,
-/// leaves it alone and returns why, owned by the caller.
 fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
     const gpa = ed.gpa;
     const old = ed.text.items;
@@ -626,7 +552,6 @@ fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
     if (mem.eql(u8, old, new)) return null;
 
     const cursor = format.mapOffset(old, new, ed.cursor);
-    // Replace only what is different.
     const start = mem.findDiff(u8, old, new).?;
     var same: usize = 0;
     while (same < @min(old.len, new.len) - start and
@@ -640,9 +565,6 @@ fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
     return null;
 }
 
-// ---------------------------------------------------------------- edits and undo
-
-/// Change the text without recording it for undo.
 fn splice(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
     try ed.text.replaceRange(ed.gpa, pos, len, bytes);
     ed.edit_count += 1;
@@ -650,7 +572,6 @@ fn splice(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
     if (ed.new_diagnostics) |*d| d.shift(pos, len, bytes.len);
 }
 
-/// Identifies the current text: equal ids mean equal text.
 fn stateId(ed: *const Editor) usize {
     const last = ed.undo_stack.last() orelse return 0;
     return last.id;
@@ -660,8 +581,6 @@ pub fn modified(ed: *const Editor) bool {
     return ed.stateId() != ed.saved_id;
 }
 
-/// Every change to the text goes through here. `bytes` must not point into
-/// `text`.
 fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
     if (len == 0 and bytes.len == 0) return;
     const gpa = ed.gpa;
@@ -673,7 +592,6 @@ fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
     }
     const edits = &ed.undo_stack.items[ed.undo_stack.items.len - 1].edits;
 
-    // Typing extends the previous edit instead of adding one per character.
     const last: ?*Edit = edits.lastPtr();
     if (len == 0 and last != null and last.?.pos + last.?.inserted.items.len == pos) {
         try last.?.inserted.appendSlice(gpa, bytes);
@@ -710,14 +628,11 @@ fn redo(ed: *Editor) !void {
     ed.undo_stack.appendAssumeCapacity(group);
 }
 
-// ---------------------------------------------------------------- text positions
-
 pub fn lineStart(ed: *const Editor, pos: usize) usize {
     const newline = mem.findScalarLast(u8, ed.text.items[0..pos], '\n') orelse return 0;
     return newline + 1;
 }
 
-/// Offset of the newline that ends the line, or the end of the text.
 pub fn lineEnd(ed: *const Editor, pos: usize) usize {
     return mem.findScalarPos(u8, ed.text.items, pos, '\n') orelse ed.text.items.len;
 }
@@ -729,25 +644,21 @@ fn firstNonBlank(ed: *const Editor, pos: usize) usize {
     return i;
 }
 
-/// Start of the character after the one at `pos`.
 fn next(ed: *const Editor, pos: usize) usize {
     if (pos >= ed.text.items.len) return ed.text.items.len;
     return pos + display.charAt(ed.text.items[pos..], 0).len;
 }
 
-/// Start of the character that ends just before `pos`.
 fn prev(ed: *const Editor, pos: usize) usize {
     var i = pos -| 1;
     while (i > 0 and pos - i < 4 and ed.text.items[i] & 0xc0 == 0x80) i -= 1;
     return if (ed.next(i) == pos) i else pos -| 1;
 }
 
-/// Screen column of `pos` within its line.
 pub fn column(ed: *const Editor, pos: usize) usize {
     return display.textWidth(ed.text.items[ed.lineStart(pos)..pos]);
 }
 
-/// The character in the line starting at `start` that covers column `goal`.
 fn atColumn(ed: *const Editor, start: usize, goal: usize) usize {
     const end = ed.lineEnd(start);
     var i = start;
@@ -761,8 +672,6 @@ fn atColumn(ed: *const Editor, start: usize, goal: usize) usize {
     return i;
 }
 
-/// Start of the line `n` lines below (or above) `pos`, stopping at the ends
-/// of the text. Null if there is no line in that direction.
 fn linesAway(ed: *const Editor, pos: usize, n: usize, dir: enum { up, down }) ?usize {
     const from = ed.lineStart(pos);
     var start = from;
@@ -777,18 +686,14 @@ fn linesAway(ed: *const Editor, pos: usize, n: usize, dir: enum { up, down }) ?u
     return if (start == from) null else start;
 }
 
-/// In normal mode the cursor sits on a character, not after the last one.
 fn clampCursor(ed: *Editor) void {
     ed.cursor = @min(ed.cursor, ed.text.items.len);
     const start = ed.lineStart(ed.cursor);
     if (ed.cursor > start and ed.cursor == ed.lineEnd(ed.cursor)) ed.cursor = ed.prev(ed.cursor);
 }
 
-// ---------------------------------------------------------------- words
-
 const Class = enum { blank, word, punct };
 
-/// `big` selects the W/B/E notion of a word: anything between blanks.
 fn class(ed: *const Editor, i: usize, big: bool) Class {
     return switch (ed.text.items[i]) {
         ' ', '\t', '\n', '\r' => .blank,
@@ -805,7 +710,6 @@ fn wordForward(ed: *const Editor, pos: usize, big: bool) usize {
         if (c != .blank) while (i < text.len and ed.class(i, big) == c) : (i += 1) {};
     }
     while (i < text.len and ed.class(i, big) == .blank) : (i += 1) {
-        // An empty line counts as a word.
         if (text[i] == '\n' and (i + 1 == text.len or text[i + 1] == '\n')) return i + 1;
     }
     return i;
@@ -824,7 +728,6 @@ fn wordBackward(ed: *const Editor, pos: usize, big: bool) usize {
     return i;
 }
 
-/// Last character of the word at `i`.
 fn wordEndAt(ed: *const Editor, pos: usize, big: bool) usize {
     const text = ed.text.items;
     var i = pos;
@@ -838,22 +741,17 @@ fn wordEnd(ed: *const Editor, pos: usize, big: bool) usize {
     var i = ed.next(pos);
     while (i < text.len and ed.class(i, big) == .blank) i += 1;
     if (i >= text.len) {
-        // No more words: go to the last character, or the empty last line.
         const last = if (mem.endsWith(u8, text, "\n")) text.len else ed.prev(text.len);
         return @max(pos, last);
     }
     return ed.wordEndAt(i, big);
 }
 
-// ---------------------------------------------------------------- motions
-
 const Motion = struct {
-    /// Null if the motion failed, which cancels the command.
     pos: ?usize,
     kind: enum { exclusive, inclusive, linewise } = .exclusive,
 };
 
-/// Returns null if `k` is not a motion. `n` is the count, 1 if not `given`.
 fn motion(ed: *Editor, k: Key, n: usize, given: bool) !?Motion {
     const text = ed.text.items;
     var pos = ed.cursor;
@@ -886,14 +784,12 @@ fn motion(ed: *Editor, k: Key, n: usize, given: bool) !?Motion {
         'w', 'W' => {
             const big = k == 'W';
             if (ed.op == 'c' and pos < text.len and ed.class(pos, big) != .blank) {
-                // cw leaves the space after the word alone.
                 pos = ed.wordEndAt(pos, big);
                 for (1..n) |_| pos = ed.wordEnd(pos, big);
                 return .{ .pos = pos, .kind = .inclusive };
             }
             for (0..n) |_| pos = ed.wordForward(pos, big);
             if (ed.op != 0) {
-                // dw on the last word of a line does not join the next line.
                 const start = ed.lineStart(pos);
                 if (start > ed.cursor and pos <= ed.firstNonBlank(pos)) pos = start - 1;
             }
@@ -935,7 +831,6 @@ fn motion(ed: *Editor, k: Key, n: usize, given: bool) !?Motion {
     }
 }
 
-/// f, F, t and T.
 fn findChar(ed: *const Editor, how: Key, target: Key, n: usize) Motion {
     var buf: [4]u8 = undefined;
     const len = std.unicode.utf8Encode(target, &buf) catch return .{ .pos = null };
@@ -959,7 +854,6 @@ fn findChar(ed: *const Editor, how: Key, target: Key, n: usize) Motion {
     return .{ .pos = if (how == 'T') ed.next(pos) else pos };
 }
 
-/// Next match of the last search from `pos`, wrapping around the text.
 fn find(ed: *Editor, pos: usize, forward: bool) !?usize {
     const text = ed.text.items;
     const pattern = ed.search.items;
@@ -1000,9 +894,6 @@ fn isWholeWord(text: []const u8, pos: usize, len: usize) bool {
         (pos + len == text.len or !isWordChar(text[pos + len]));
 }
 
-// ---------------------------------------------------------------- operators
-
-/// Move to the motion's target, or apply the pending operator up to it.
 fn applyMotion(ed: *Editor, m: Motion) !void {
     const op = ed.op;
     ed.clearPending();
@@ -1030,7 +921,6 @@ fn operateChars(ed: *Editor, op: Key, a: usize, b: usize) !void {
     if (op == 'c') ed.mode = .insert else ed.clampCursor();
 }
 
-/// Operate on all lines from the one containing `a` to the one containing `b`.
 fn operateLines(ed: *Editor, op: Key, a: usize, b: usize) !void {
     const start = ed.lineStart(a);
     const end = ed.lineEnd(b);
@@ -1043,7 +933,6 @@ fn operateLines(ed: *Editor, op: Key, a: usize, b: usize) !void {
             ed.mode = .insert;
         },
         else => {
-            // Remove one newline too: the one after, or before the last line.
             const from = if (end == ed.text.items.len) start -| 1 else start;
             const to = if (end == ed.text.items.len) end else end + 1;
             try ed.replace(from, to - from, "");
@@ -1097,7 +986,6 @@ fn replaceChars(ed: *Editor, k: Key, n: usize) !void {
     }
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(ed.gpa);
-    // Like vim, r<Enter> inserts a single newline whatever the count.
     for (0..if (k == input.enter) 1 else n) |_| try bytes.appendSlice(ed.gpa, buf[0..len]);
     const start = ed.cursor;
     try ed.replace(start, end - start, bytes.items);
@@ -1119,8 +1007,6 @@ fn joinLines(ed: *Editor, n: usize) !void {
     ed.clampCursor();
 }
 
-// ---------------------------------------------------------------- keys
-
 fn clearPending(ed: *Editor) void {
     ed.op = 0;
     ed.op_count = 0;
@@ -1128,12 +1014,10 @@ fn clearPending(ed: *Editor) void {
     ed.prefix = 0;
 }
 
-/// Whether the next key starts a new command.
 fn idle(ed: *const Editor) bool {
     return ed.mode == .normal and !ed.pasting and ed.op == 0 and ed.count == 0 and ed.prefix == 0;
 }
 
-/// Handle one key press.
 pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
     ed.lookup_wanted = null;
     if (!ed.replaying) {
@@ -1173,7 +1057,6 @@ pub fn feed(ed: *Editor, k: Key) Allocator.Error!void {
 
 fn pasteKey(ed: *Editor, k: Key) !void {
     if (k > 0x10ffff or (k < 0x20 and k != input.enter and k != '\n' and k != '\t')) return;
-    // Terminals send line breaks as \r, \n or both.
     const items = ed.paste.items;
     if (k == '\n' and items.len > 0 and items[items.len - 1] == '\r') {
         items[items.len - 1] = '\n';
@@ -1184,8 +1067,6 @@ fn pasteKey(ed: *Editor, k: Key) !void {
     try ed.paste.appendSlice(ed.gpa, buf[0..len]);
 }
 
-/// Insert the pasted text as it is, without automatic indentation, and
-/// without running it as commands in normal mode.
 fn finishPaste(ed: *Editor) !void {
     const bytes = ed.paste.items;
     mem.replaceScalar(u8, bytes, '\r', '\n');
@@ -1237,7 +1118,6 @@ fn normalKey(ed: *Editor, k: Key) !void {
             if (k == 's') return ed.pickSymbol();
             if (k == 'd') return ed.pickProblem();
             if (k == 'b') return ed.pickBuffer();
-            // Not a mapping: space moves right, then the key acts by itself.
             try ed.applyMotion((try ed.motion(' ', n, given)).?);
             ed.goal_col = ed.column(ed.cursor);
             if (!ed.replaying) {
@@ -1270,7 +1150,6 @@ fn normalKey(ed: *Editor, k: Key) !void {
             return;
         },
         'G', 'n', 'N', '*' => if (ed.op == 0) try ed.pushJump(),
-        // Space is the leader key, except after an operator.
         ' ' => if (ed.op == 0) {
             ed.prefix = k;
             return;
@@ -1299,7 +1178,6 @@ fn normalKey(ed: *Editor, k: Key) !void {
         else => {},
     }
 
-    // Everything below is a complete command.
     ed.clearPending();
     switch (k) {
         'x', input.delete => try ed.shorthand('d', 'l', n),
@@ -1355,7 +1233,7 @@ fn normalKey(ed: *Editor, k: Key) !void {
         ctrl('g') => try ed.pickWord(),
         'L' => try ed.pickSearch(null),
         ctrl('o') => try ed.travel(true),
-        '\t' => try ed.travel(false), // the same key as Ctrl-I
+        '\t' => try ed.travel(false),
         ctrl('d') => ed.scroll(@max(ed.height / 2, 1), true),
         ctrl('u') => ed.scroll(@max(ed.height / 2, 1), false),
         ctrl('f'), input.page_down => ed.scroll(ed.height, true),
@@ -1370,7 +1248,6 @@ fn normalKey(ed: *Editor, k: Key) !void {
     }
 }
 
-/// Start a line below or above, indented to fit the current one.
 fn openLine(ed: *Editor, below: bool) !void {
     const start = ed.lineStart(ed.cursor);
     const end = ed.lineEnd(start);
@@ -1382,7 +1259,6 @@ fn openLine(ed: *Editor, below: bool) !void {
     const indent = try ed.indentation(start, first, deeper);
     defer ed.gpa.free(indent);
 
-    // The cursor moves after the edit, so that undo restores it.
     const pos = if (below) end else start;
     try ed.replace(pos, 0, "\n");
     ed.cursor = if (below) pos + 1 else pos;
@@ -1391,19 +1267,15 @@ fn openLine(ed: *Editor, below: bool) !void {
     ed.only_indent = true;
 }
 
-/// Enter in insert mode. `was_indent` says the line has only automatic
-/// indentation, which moves to the new line.
 fn breakLine(ed: *Editor, was_indent: bool) !void {
     const start = ed.lineStart(ed.cursor);
     const end = ed.lineEnd(start);
     const first = ed.firstNonBlank(start);
     if (ed.cursor <= first and first < end) {
-        // Before the text: move the line down as it is.
         try ed.replace(start, 0, "\n");
         ed.cursor += 1;
         return;
     }
-    // Blanks at the break are replaced by the indentation.
     var rest = ed.cursor;
     while (rest < end and (ed.text.items[rest] == ' ' or ed.text.items[rest] == '\t')) rest += 1;
 
@@ -1423,8 +1295,6 @@ fn breakLine(ed: *Editor, was_indent: bool) !void {
     ed.only_indent = rest == end;
 }
 
-/// Before typing a closing bracket: if it comes first on its line, indent it
-/// like the line of the opening one.
 fn alignCloser(ed: *Editor) !void {
     const start = ed.lineStart(ed.cursor);
     if (!ed.isZig() or ed.cursor > ed.firstNonBlank(start)) return;
@@ -1448,7 +1318,6 @@ fn isCloser(c: u8) bool {
     return c == '}' or c == ')' or c == ']';
 }
 
-/// Copy of the blanks at start..end, plus one level if `deeper`.
 fn indentation(ed: *Editor, start: usize, end: usize, deeper: bool) ![]u8 {
     const text = ed.text.items;
     const blanks = text[start..end];
@@ -1460,8 +1329,6 @@ fn indentation(ed: *Editor, start: usize, end: usize, deeper: bool) ![]u8 {
     return mem.concat(ed.gpa, u8, &.{ blanks, level });
 }
 
-/// Whether Zig code in start..end, part of one line, ends with an opening
-/// bracket. A comment after it does not matter.
 fn endsWithOpener(ed: *Editor, start: usize, end: usize) !bool {
     if (!ed.isZig()) return false;
     var highlighter: syntax.Highlighter = .{ .language = .zig };
@@ -1477,8 +1344,6 @@ fn endsWithOpener(ed: *Editor, start: usize, end: usize) !bool {
     return false;
 }
 
-/// Copy of the indentation of the line with the innermost bracket that is
-/// still open at `pos`. Null if there is none.
 fn openerIndentation(ed: *Editor, pos: usize) !?[]u8 {
     var highlighter: syntax.Highlighter = .{ .language = .zig };
     defer highlighter.deinit(ed.gpa);
@@ -1487,7 +1352,6 @@ fn openerIndentation(ed: *Editor, pos: usize) !?[]u8 {
     while (true) {
         const start = ed.lineStart(end);
         const line = ed.text.items[start..end];
-        // Looking at styles skips brackets in strings and comments.
         const styles = try highlighter.run(ed.gpa, line);
         var i = styles.len;
         while (i > 0) {
@@ -1508,7 +1372,6 @@ fn shorthand(ed: *Editor, op: Key, k: Key, n: usize) !void {
     try ed.applyMotion((try ed.motion(k, n, true)).?);
 }
 
-/// A position in the last of `n` lines, counting from the cursor's line.
 fn lastOfLines(ed: *const Editor, n: usize) usize {
     return ed.linesAway(ed.cursor, n - 1, .down) orelse ed.cursor;
 }
@@ -1516,14 +1379,11 @@ fn lastOfLines(ed: *const Editor, n: usize) usize {
 fn scroll(ed: *Editor, lines: usize, down: bool) void {
     ed.keep_goal = true;
     const start = ed.linesAway(ed.cursor, lines, if (down) .down else .up) orelse return;
-    // Move the window along with the cursor; render() fixes any overshoot.
     ed.top = if (down) ed.top + lines else ed.top -| lines;
     ed.top = @min(ed.top, mem.countScalar(u8, ed.text.items[0..start], '\n'));
     ed.cursor = ed.atColumn(start, ed.goal_col);
     ed.clampCursor();
 }
-
-// ---------------------------------------------------------------- diagnostics
 
 pub fn clearDiagnostics(ed: *Editor) void {
     if (ed.diagnostics) |*d| d.deinit();
@@ -1532,7 +1392,6 @@ pub fn clearDiagnostics(ed: *Editor) void {
     ed.new_diagnostics = null;
 }
 
-/// Takes ownership.
 pub fn setDiagnostics(ed: *Editor, diagnostics: Diagnostics) void {
     if (ed.new_diagnostics) |*d| d.deinit();
     ed.new_diagnostics = diagnostics;
@@ -1546,8 +1405,6 @@ fn showDiagnostics(ed: *Editor) void {
     ed.new_diagnostics = null;
 }
 
-// ---------------------------------------------------------------- completion
-
 fn closeCompletion(ed: *Editor) void {
     if (ed.completion) |*c| c.deinit();
     ed.completion = null;
@@ -1559,15 +1416,12 @@ fn isWordChar(c: u8) bool {
     return c == '_' or c >= 0x80 or std.ascii.isAlphanumeric(c);
 }
 
-/// Start of the word that ends at `pos`, or `pos` if there is none.
 pub fn wordStart(ed: *const Editor, pos: usize) usize {
     var i = pos;
     while (i > 0 and isWordChar(ed.text.items[i - 1])) i -= 1;
     return i;
 }
 
-/// Offer completions, unless what they were asked for is history. Takes
-/// ownership.
 pub fn showCompletion(ed: *Editor, completion: Completion) !void {
     var c = completion;
     if (ed.mode != .insert or ed.completion_word != ed.wordStart(ed.cursor)) return c.deinit();
@@ -1577,7 +1431,6 @@ pub fn showCompletion(ed: *Editor, completion: Completion) !void {
     if (c.matches.items.len > 0) ed.completion = c else c.deinit();
 }
 
-/// Keys that control the menu. Returns whether `k` was one of them.
 fn completionKey(ed: *Editor, k: Key) !bool {
     if (ed.completion) |*c| switch (k) {
         input.down, ctrl('n') => c.move(true),
@@ -1592,7 +1445,6 @@ fn completionKey(ed: *Editor, k: Key) !bool {
         ctrl('n'), ctrl('p') => ed.wantCompletion(),
         else => return false,
     }
-    // Repeating the change does not need these.
     if (!ed.replaying) _ = ed.recording.pop();
     return true;
 }
@@ -1607,8 +1459,6 @@ fn acceptCompletion(ed: *Editor) !void {
     const typed = ed.text.items[item.start..ed.cursor];
     const after = ed.text.items[ed.cursor..][0..item.after];
 
-    // There is no menu when the change is repeated, so record keys that do
-    // the same without one.
     _ = ed.recording.pop();
     for (typed) |byte| if (byte & 0xc0 != 0x80) try ed.recording.append(ed.gpa, input.backspace);
     for (after) |byte| if (byte & 0xc0 != 0x80) try ed.recording.append(ed.gpa, input.delete);
@@ -1623,7 +1473,6 @@ fn acceptCompletion(ed: *Editor) !void {
     ed.closeCompletion();
 }
 
-/// After a key in insert mode: narrow the menu down, close it, or ask for one.
 fn updateCompletion(ed: *Editor, k: Key) !void {
     if (ed.mode != .insert or ed.replaying) return ed.closeCompletion();
     const word = ed.wordStart(ed.cursor);
@@ -1640,7 +1489,6 @@ fn updateCompletion(ed: *Editor, k: Key) !void {
 
     if (in_word) {
         const missing = if (ed.completion) |c| c.incomplete else ed.completion_word == null;
-        // As in nvim-cmp with keyword_length = 2.
         const long_enough = ed.next(word) < ed.cursor and !std.ascii.isDigit(ed.text.items[word]);
         if (missing and long_enough) ed.wantCompletion();
     } else if (typed and k < 0x80) {
@@ -1658,7 +1506,6 @@ fn typeKey(ed: *Editor, k: Key) !void {
     const was_indent = ed.only_indent;
     ed.only_indent = false;
     if (was_indent and (k == input.esc or k == ctrl('c'))) {
-        // Nothing was typed on the new line: don't leave trailing blanks.
         const start = ed.lineStart(ed.cursor);
         try ed.replace(start, ed.cursor - start, "");
         ed.cursor = start;
@@ -1729,7 +1576,6 @@ fn commandKey(ed: *Editor, k: Key) !void {
     }
 }
 
-/// Run a ':' command.
 fn execute(ed: *Editor, line: []const u8) !void {
     if (line.len == 0) return;
     if (std.fmt.parseInt(usize, line, 10)) |number| {
@@ -1762,15 +1608,10 @@ fn execute(ed: *Editor, line: []const u8) !void {
     }
 }
 
-// ---------------------------------------------------------------- tests
-
-/// Type `keys` into `text`, then compare. '|' marks the cursor in `expected`.
-/// In `keys`, "\x1b" is escape and "\r" is enter.
 fn expectKeys(text: []const u8, keys: []const u8, expected: []const u8) !void {
     return expectFileKeys("x.txt", text, keys, expected);
 }
 
-/// In `keys`, "\x01" and "\x02" are the start and end of a paste.
 fn expectFileKeys(path: []const u8, text: []const u8, keys: []const u8, expected: []const u8) !void {
     const gpa = std.testing.allocator;
     var ed: Editor = .init(gpa, std.testing.io);
@@ -1929,7 +1770,6 @@ test "completion menu" {
     try std.testing.expectEqualStrings("parse", ed.text.items);
     try std.testing.expect(ed.completion == null);
 
-    // A trigger character opens it at once, and narrowing works.
     try ed.feed('.');
     try std.testing.expect(ed.completion_wanted);
     try ed.showCompletion(try .initTest(labels, 6));
@@ -1939,7 +1779,6 @@ test "completion menu" {
     try ed.feed(ctrl('y'));
     try std.testing.expectEqualStrings("parse.print", ed.text.items);
 
-    // Repeating and undoing treat it as typed text.
     try ed.feed(input.esc);
     try ed.feed('o');
     try ed.feed(input.esc);
@@ -1956,14 +1795,12 @@ test "completion menu" {
     for (" \x1b.") |k| try ed.feed(k);
     try std.testing.expectEqualStrings("printprint  ", ed.text.items);
 
-    // Tab accepts too, but is a plain tab without a menu.
     for ("opr") |k| try ed.feed(k);
     try ed.showCompletion(try .initTest(labels, ed.wordStart(ed.cursor)));
     for ("\t\t") |k| try ed.feed(k);
     try std.testing.expect(mem.endsWith(u8, ed.text.items, "\nprint\t"));
     for ("\x1bu") |k| try ed.feed(k);
 
-    // Late and unwanted answers are dropped, and other keys close the menu.
     try ed.showCompletion(try .initTest(labels, 0));
     try std.testing.expect(ed.completion == null);
     for ("opa") |k| try ed.feed(k);
@@ -2029,7 +1866,7 @@ test "jump to a symbol" {
     var ed: Editor = .init(std.testing.allocator, std.testing.io);
     defer ed.deinit();
     try ed.text.appendSlice(ed.gpa, "const a = 1;\nfn b() void {}\nfn c() void {}");
-    for (" s") |k| try ed.feed(k); // not a Zig file
+    for (" s") |k| try ed.feed(k);
     try std.testing.expectEqual(.normal, ed.mode);
     ed.path = try ed.gpa.dupe(u8, "x.zig");
     for (" sfunc\x7f\x7f\x7f\x7fb\r") |k| try ed.feed(k);
@@ -2048,7 +1885,7 @@ test "jumping back and forth" {
             try std.testing.expectEqual(cursor, e.cursor);
         }
     };
-    for ("jl") |k| try ed.feed(k); // on the é, at 3
+    for ("jl") |k| try ed.feed(k);
     try expect.at(&ed, 'G', 12);
     for ("/foo\r") |k| try ed.feed(k);
     try expect.at(&ed, ctrl('o'), 12);
@@ -2057,12 +1894,10 @@ test "jumping back and forth" {
     try expect.at(&ed, '\t', 12);
     try expect.at(&ed, '\t', 8);
     try expect.at(&ed, '\t', 8);
-    // A new jump forgets the newer places.
     try expect.at(&ed, ctrl('o'), 12);
     for ("gg") |k| try ed.feed(k);
     try expect.at(&ed, '\t', 0);
     try expect.at(&ed, ctrl('o'), 12);
-    // Lines may be gone.
     for (":2\rdG") |k| try ed.feed(k);
     try expect.at(&ed, ctrl('o'), 0);
     for (0..150) |_| try ed.feed('G');
@@ -2098,16 +1933,13 @@ test "random keys keep the cursor valid and undo restores the text" {
         var ed: Editor = .init(gpa, std.testing.io);
         defer ed.deinit();
         try ed.text.appendSlice(gpa, original);
-        // Zig files have more automatic indentation, but also symbols.
         if (round % 2 == 0) ed.path = try gpa.dupe(u8, "x.zon");
         for (0..150) |_| {
-            if (ed.text.items.len > 20_000) break; // counted puts grow fast
-            // Numbers under 100 keep repeat counts affordable.
+            if (ed.text.items.len > 20_000) break;
             if (ed.count > 9) ed.count = 9;
             const k = codepoints[random.uintLessThan(usize, total)];
-            if (ed.prefix == ' ' and k == 'f') continue; // would run git
+            if (ed.prefix == ' ' and k == 'f') continue;
             try ed.feed(k);
-            // Play the language server.
             if (ed.completion_wanted) {
                 const labels: []const []const u8 = &.{ "foo", "é日本", "bar" };
                 try ed.showCompletion(try .initTest(labels, ed.wordStart(ed.cursor)));
@@ -2179,7 +2011,6 @@ test "buffers" {
     try std.testing.expect(mem.startsWith(u8, items[1], "2 %+ "));
     try std.testing.expectEqualStrings("ello", (try previewOf(&ed, "two")).text);
 
-    // Unsaved changes stay.
     for ("\x17one\r") |k| try ed.feed(k);
     try std.testing.expect(mem.endsWith(u8, ed.path.?, "two"));
     try ed.feed('u');
@@ -2187,7 +2018,6 @@ test "buffers" {
     try std.testing.expect(mem.endsWith(u8, ed.path.?, "one"));
     try std.testing.expectEqual(5, ed.cursor);
 
-    // Opening a file again does not list it twice.
     for (" b") |k| try ed.feed(k);
     try std.testing.expectEqual(2, ed.picker.?.items.items.len);
     try std.testing.expect(mem.startsWith(u8, ed.picker.?.items.items[1], "2 #  "));
@@ -2241,7 +2071,6 @@ test "saving formats" {
     try std.testing.expect(!ed.modified());
     try std.testing.expectEqual('b', ed.text.items[ed.cursor]);
 
-    // It is one change, and not one that `.` repeats.
     try ed.feed('u');
     try std.testing.expect(mem.startsWith(u8, ed.text.items, "const a=1;"));
     try ed.feed(ctrl('r'));
@@ -2250,7 +2079,6 @@ test "saving formats" {
     try std.testing.expect(ed.modified());
     try ed.feed('u');
 
-    // Broken code is saved anyway.
     for ("ggdwx:w\r") |k| try ed.feed(k);
     try expectFile(tmp.dir, "a.zig", " = 1;\nfn f() void {\n    a(b);\n}\n");
     try std.testing.expect(mem.find(u8, ed.message.items, "written, not formatted: 1:") != null);

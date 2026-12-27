@@ -1,6 +1,3 @@
-//! Reads the keyboard layout, which the compositor sends as an XKB keymap in
-//! its text format, and finds the symbols of keys.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -9,7 +6,6 @@ const Keymap = @This();
 arena: std.heap.ArenaAllocator,
 keys: std.AutoHashMapUnmanaged(u32, Key) = .empty,
 
-/// A character, or one of the named keys above the range of Unicode.
 pub const Symbol = enum(u32) {
     none = 0,
     backspace = 0x08,
@@ -54,7 +50,6 @@ pub const Symbol = enum(u32) {
     super_left,
     super_right,
     level3_shift,
-    /// Known to be a key without a character.
     other,
     _,
 
@@ -70,8 +65,6 @@ pub const Symbol = enum(u32) {
     }
 };
 
-/// From X11's number for a symbol, as in xkbcommon-keysyms.h, except for those
-/// which stand for characters outside of Latin 1 and Unicode.
 fn fromNumber(number: u32) Symbol {
     return switch (number) {
         0 => .none,
@@ -119,7 +112,6 @@ fn char(cp: u21) Symbol {
     return @fromBackingInt(cp);
 }
 
-/// The bits which the compositor sends.
 pub const Modifiers = packed struct(u8) {
     shift: bool = false,
     lock: bool = false,
@@ -135,7 +127,6 @@ pub const Modifiers = packed struct(u8) {
     }
 };
 
-/// Virtual modifiers have had the same places for decades.
 const modifier_names: std.StaticStringMap(Modifiers) = .initComptime(.{
     .{ "Shift", Modifiers{ .shift = true } },     .{ "Lock", Modifiers{ .lock = true } },
     .{ "Control", Modifiers{ .control = true } }, .{ "Mod1", Modifiers{ .alt = true } },
@@ -147,7 +138,6 @@ const modifier_names: std.StaticStringMap(Modifiers) = .initComptime(.{
     .{ "LevelFive", Modifiers{ .mod3 = true } },
 });
 
-/// Decides which of a key's symbols the modifiers choose.
 const Type = struct {
     mask: u8 = 0,
     maps: []const Map = &.{},
@@ -169,9 +159,7 @@ pub fn deinit(k: *Keymap) void {
 
 pub const Pressed = struct {
     symbol: Symbol,
-    /// What the key gives without modifiers.
     base: Symbol,
-    /// What it gives with only shift.
     shifted: Symbol,
 };
 
@@ -184,7 +172,6 @@ pub fn press(k: *const Keymap, code: u32, modifiers: Modifiers, group_index: u32
     return .{ .symbol = symbol, .base = pick(group, .{}), .shifted = pick(group, .{ .shift = true }) };
 }
 
-/// The key's Latin letter, for shortcuts in layouts which have none.
 pub fn latin(k: *const Keymap, code: u32) ?u21 {
     const key = k.keys.get(code) orelse return null;
     for (key.groups) |group| if (pick(group, .{}).character()) |cp| if (cp < 0x80) return cp;
@@ -210,8 +197,6 @@ fn isLetterPair(symbols: []const Symbol) bool {
     return symbols[0] != symbols[1] and upper(symbols[0]) == symbols[1];
 }
 
-// Parsing
-
 const Error = error{InvalidKeymap} || Allocator.Error;
 
 pub fn parse(gpa: Allocator, text: []const u8) Error!Keymap {
@@ -221,7 +206,6 @@ pub fn parse(gpa: Allocator, text: []const u8) Error!Keymap {
     errdefer k.deinit();
     var p: Reader = .{ .text = text, .tmp = scratch.allocator(), .arena = k.arena.allocator(), .keymap = &k };
 
-    // Every line has a name, its number, and the character or 0.
     var words = std.mem.tokenizeAny(u8, @embedFile("keysyms.txt"), " \n");
     while (words.next()) |name| {
         const number = std.fmt.parseInt(u32, words.next().?, 16) catch unreachable;
@@ -293,7 +277,6 @@ const Reader = struct {
         while (!(try p.need()).is(sign)) {}
     }
 
-    /// Up to and with the matching bracket, after the opening one.
     fn skipBlock(p: *Reader) Error!void {
         var depth: usize = 1;
         while (depth > 0) {
@@ -438,7 +421,6 @@ const Reader = struct {
             const t = try p.need();
             if (t.is("]")) return out.items;
             if (t.is("{")) {
-                // Several symbols at once, of which the first has to do.
                 const first = try p.need();
                 try out.append(p.arena, p.symbol(first.text));
                 if (!first.is("}")) try p.skipBlock();
@@ -447,7 +429,6 @@ const Reader = struct {
     }
 
     fn symbol(p: *Reader, name: []const u8) Symbol {
-        // Compositors may write numbers instead of names.
         const number = if (std.mem.startsWith(u8, name, "0x"))
             std.fmt.parseInt(u32, name[2..], 16) catch 0
         else if (name.len == 1)
@@ -462,7 +443,6 @@ const Reader = struct {
         return fromNumber(number);
     }
 
-    /// Types are left out where they follow from the symbols.
     fn guessType(p: *Reader, list: []const Symbol) Type {
         const name = switch (list.len) {
             0, 1 => "ONE_LEVEL",

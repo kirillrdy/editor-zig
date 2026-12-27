@@ -1,5 +1,3 @@
-//! Finds fonts, and draws characters with whichever has them.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -16,9 +14,7 @@ const Library = @This();
 
 gpa: Allocator,
 io: Io,
-/// Holds what is kept until exit.
 arena: std.heap.ArenaAllocator,
-/// Holds what depends on the size.
 glyph_arena: std.heap.ArenaAllocator,
 fonts: std.ArrayList(Font) = .empty,
 family: []const u8,
@@ -36,21 +32,17 @@ const Font = struct {
     face: union(enum) { unloaded, failed, loaded: Face } = .unloaded,
 };
 
-/// In pixels.
 pub const Metrics = struct {
     width: usize,
     height: usize,
     baseline: usize,
-    /// Of underlines and drawn boxes.
     line: usize,
     underline: usize,
     strike: usize,
 };
 
-/// Something to draw in one cell, or two when `wide`.
 pub const Character = packed struct(u64) {
     cp: u21,
-    /// A hash of the characters which combine with it.
     cluster: u40 = 0,
     bold: bool = false,
     italic: bool = false,
@@ -59,7 +51,6 @@ pub const Character = packed struct(u64) {
 
 pub const Glyph = struct {
     mask: Rasterizer.Mask = .{},
-    /// If there is one, it is used instead of the mask, with the same bounds.
     picture: ?[]const [4]u8 = null,
 };
 
@@ -79,8 +70,6 @@ pub fn deinit(lib: *Library) void {
     lib.glyph_arena.deinit();
 }
 
-// Finding fonts
-
 fn chooseFamily(lib: *Library, wanted: ?[]const u8) ![]const u8 {
     if (wanted) |name| {
         const lower = try std.ascii.allocLowerString(lib.arena.allocator(), name);
@@ -94,7 +83,6 @@ fn chooseFamily(lib: *Library, wanted: ?[]const u8) ![]const u8 {
     return error.FontNotFound;
 }
 
-/// Looks where fontconfig would.
 fn scan(lib: *Library, environ: *const std.process.Environ.Map) !void {
     var scratch: std.heap.ArenaAllocator = .init(lib.gpa);
     defer scratch.deinit();
@@ -219,7 +207,6 @@ fn load(lib: *Library, i: usize) ?*Face {
     const f = &lib.fonts.items[i];
     if (f.face == .unloaded) {
         f.face = .failed;
-        // Stays mapped until exit.
         const file = map(f.path) orelse return null;
         f.face = .{ .loaded = Face.init(file, f.member, @floatFromInt(f.weight)) catch return null };
     }
@@ -248,9 +235,6 @@ fn findFont(lib: *Library, c: Character, as_picture: bool) ?usize {
     return null;
 }
 
-// Drawing
-
-/// Forgets all glyphs of the old size, given in pixels.
 pub fn setSize(lib: *Library, size: f32) void {
     if (size == lib.size) return;
     lib.size = size;
@@ -262,7 +246,6 @@ pub fn setSize(lib: *Library, size: f32) void {
     const ascent = face.ascent * scale;
     const height = @round((face.ascent + face.descent + face.line_gap) * scale);
     const baseline = @round(ascent + face.line_gap * scale / 2);
-    // Rounded up, or lines look thin next to the text on dense screens.
     const line = @max(1, @ceil(face.underline_thickness * scale));
     const underline = @min(height - line, baseline + @max(1, @round(face.underline_position * scale)));
     lib.metrics = .{
@@ -275,7 +258,6 @@ pub fn setSize(lib: *Library, size: f32) void {
     };
 }
 
-/// Positioned from the top left of the cell.
 pub fn glyph(lib: *Library, c: Character, marks: []const u21) !*const Glyph {
     const entry = try lib.glyphs.getOrPut(lib.gpa, c);
     if (!entry.found_existing) {
@@ -301,7 +283,6 @@ fn draw(lib: *Library, c: Character, marks: []const u21) !Glyph {
         if (face.bitmap(face.glyphIndex(c.cp))) |b| return lib.drawPicture(scratch.allocator(), b, c.wide);
         try lib.addOutline(&out, i, c, c.cp);
     } else {
-        // Make missing characters visible.
         try lib.addOutline(&out, lib.match(lib.family, false, false).?, c, 0xFFFD);
     }
     for (marks) |mark| {
@@ -323,13 +304,10 @@ fn addOutline(lib: *Library, out: *Rasterizer, i: usize, c: Character, cp: u21) 
     const room = cells * @as(f32, @floatFromInt(lib.metrics.width));
     const advance = face.advance(index);
     var scale = lib.size / face.units_per_em;
-    // Characters from other fonts can be too wide.
     if (advance * scale > room * 1.1) scale = room / advance;
 
-    // Lower case letters look sharp when they end at a whole pixel.
     const x_height = face.x_height * scale;
     const stretch = if (x_height > 3) @round(x_height) / x_height else 1;
-    // A mark without a width belongs over the character before it.
     const left = if (advance == 0) room else (room - advance * scale) / 2;
     out.transform = .{
         .scale = .{ scale, scale * stretch },

@@ -1,4 +1,3 @@
-//! How text maps to terminal cells, and drawing a frame.
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -11,14 +10,10 @@ const symbols = @import("symbols.zig");
 const syntax = @import("syntax.zig");
 
 const tab_width = 8;
-/// Width of the name column when picking symbols.
 const symbol_width = 50;
 
-/// One character of text: `len` bytes drawn as `width` cells. Bytes that are
-/// not valid UTF-8 count as one character each.
 pub const Char = struct { len: usize, width: usize, cp: ?u21 };
 
-/// `text` must not be empty. `col` is the column it will be drawn at.
 pub fn charAt(text: []const u8, col: usize) Char {
     const bad: Char = .{ .len = 1, .width = 1, .cp = null };
     const len = std.unicode.utf8ByteSequenceLength(text[0]) catch return bad;
@@ -26,7 +21,7 @@ pub fn charAt(text: []const u8, col: usize) Char {
     const cp = std.unicode.utf8Decode(text[0..len]) catch return bad;
     const width: usize = switch (cp) {
         '\t' => tab_width - col % tab_width,
-        0...8, 10...0x1f, 0x7f => 2, // drawn as ^X
+        0...8, 10...0x1f, 0x7f => 2,
         0x80...0x9f => return .{ .len = len, .width = 1, .cp = null },
         0x300...0x36f, 0x200b...0x200f, 0x202a...0x202e, 0x2060...0x2069 => 0,
         0x20d0...0x20ff, 0xfe00...0xfe0f, 0xfeff => 0,
@@ -50,16 +45,12 @@ pub fn textWidth(text: []const u8) usize {
     return col;
 }
 
-/// Append the part of `text` that is visible in columns left..left+cols.
 fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usize, cols: usize) !void {
     return drawStyled(out, gpa, text, &.{}, &.{}, left, cols);
 }
 
-/// Part of a line, in bytes.
 const Range = struct { start: usize, end: usize };
 
-/// Like drawText, with a style for each byte, and some parts underlined.
-/// `styles` may also be empty.
 fn drawStyled(
     out: *std.ArrayList(u8),
     gpa: Allocator,
@@ -78,7 +69,6 @@ fn drawStyled(
         const c = charAt(text[i..], col);
         const next = col + c.width;
         if (c.cp == '\t' or (c.width > 0 and (col < left or next > right))) {
-            // Tabs, and characters cut by the screen edge, become blanks.
             const visible = @min(next, right) -| @max(col, left);
             try out.appendNTimes(gpa, ' ', visible);
         } else if (col >= left) {
@@ -94,7 +84,6 @@ fn drawStyled(
             }
             if (c.cp) |cp| switch (cp) {
                 0...0x1f, 0x7f => try out.appendSlice(gpa, &.{ '^', @as(u8, @intCast(cp)) ^ 0x40 }),
-                // Invisible direction controls could reorder the whole screen.
                 0x200e, 0x200f, 0x202a...0x202e, 0x2060...0x2069 => {},
                 else => try out.appendSlice(gpa, text[i..][0..c.len]),
             } else try out.append(gpa, '?');
@@ -105,17 +94,13 @@ fn drawStyled(
     if (current != .none or is_underlined) try out.appendSlice(gpa, syntax.Style.none.code());
 }
 
-/// Width of the line number column, including the space after it. Zero when
-/// the window is too narrow to spare the room.
 fn gutterWidth(line_count: usize, cols: usize) usize {
     const width = @max(std.fmt.count("{d}", .{line_count}), 3) + 1;
     return if (cols >= width + 10) @intCast(width) else 0;
 }
 
-/// Scroll so the cursor is visible, then draw the whole screen into `out`.
 pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !void {
     const text = ed.text.items;
-    // Signs for errors go left of the line numbers.
     const diagnostics: Diagnostics = ed.diagnostics orelse .{ .arena = undefined, .items = &.{} };
     const signs: usize = if (diagnostics.items.len > 0 and cols > 20) 2 else 0;
     const numbers = gutterWidth(mem.countScalar(u8, text, '\n') + 1, cols - signs);
@@ -137,7 +122,6 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
     var highlighter: syntax.Highlighter = .{ .language = .of(ed.path orelse "") };
     defer highlighter.deinit(gpa);
 
-    // The message for the cursor line, if there was no room for it there.
     var hidden_message = false;
 
     var start: ?usize = line_start;
@@ -155,7 +139,6 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
                     try out.appendSlice(gpa, "  ");
             }
             if (numbers > 0) {
-                // Distance from the cursor, or the real number on its own line.
                 const number = if (row == line) line + 1 else @max(row, line) - @min(row, line);
                 if (row != line) try out.appendSlice(gpa, "\x1b[2m");
                 try out.print(gpa, "{d: >[1]} ", .{ number, numbers - 1 });
@@ -173,7 +156,6 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
         try out.appendSlice(gpa, "\x1b[K\r\n");
     }
 
-    // Status bar.
     var status: std.ArrayList(u8) = .empty;
     defer status.deinit(gpa);
     try status.print(gpa, " {s}{s}  {d}:{d}", .{
@@ -187,7 +169,6 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
     try out.appendNTimes(gpa, ' ', cols -| textWidth(status.items));
     try out.appendSlice(gpa, "\x1b[m\r\n");
 
-    // Message or command line.
     var cur_row = line - ed.top + 1;
     var cur_col = gutter + col - ed.left + 1;
     switch (ed.mode) {
@@ -203,7 +184,6 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
             cur_col = width - scroll + 1;
         },
         .insert => {
-            // The details of a completion, which can be long, go here.
             var hint: []const u8 = "-- INSERT --";
             if (ed.completion) |c| {
                 const detail = c.selectedItem().detail;
@@ -231,7 +211,6 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
         cur_row, cur_col = try renderPicker(picker, out, gpa, rows, cols);
         bar = picker.insert;
     }
-    // Place the cursor and pick its shape, bar or block.
     try out.print(gpa, "\x1b[{d};{d}H\x1b[{d} q\x1b[?25h", .{
         cur_row, cur_col, @as(u8, if (bar) 6 else 2),
     });
@@ -241,14 +220,11 @@ fn firstLine(text: []const u8) []const u8 {
     return text[0 .. mem.findScalar(u8, text, '\n') orelse text.len];
 }
 
-/// The parts of the line at start..end that have an error or warning. More
-/// than fit in `buf` are left out.
 fn underlines(diagnostics: Diagnostics, text: []const u8, start: usize, end: usize, buf: []Range) []const Range {
     var len: usize = 0;
     for (diagnostics.items) |item| {
         if (item.start > end) break;
         if (len == buf.len) break;
-        // At least one character, so that there is something to see.
         const item_end = if (item.end > item.start or item.start >= text.len)
             item.end
         else
@@ -260,9 +236,6 @@ fn underlines(diagnostics: Diagnostics, text: []const u8, start: usize, end: usi
     return buf[0..len];
 }
 
-/// Draw the message of `item` after its line, which ends at `col`. There is
-/// one block for each of the `count` problems in the line. Returns whether
-/// the message fit.
 fn drawMessage(out: *std.ArrayList(u8), gpa: Allocator, count: usize, item: Diagnostics.Item, col: usize, cols: usize) !bool {
     if (col >= cols) return false;
     var line: std.ArrayList(u8) = .empty;
@@ -276,12 +249,8 @@ fn drawMessage(out: *std.ArrayList(u8), gpa: Allocator, count: usize, item: Diag
     return textWidth(line.items) <= cols - col;
 }
 
-/// Screen area, 1-based, including the border.
 const Box = struct { row: usize, col: usize, height: usize, width: usize };
 
-/// Draw the picker over the frame, laid out like Telescope: results above the
-/// prompt, and a preview on the right if the window is wide enough. Returns
-/// the cursor position.
 fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !struct { usize, usize } {
     const width = @min(@max(cols * 8 / 10, 20), cols);
     const height = @min(@max(rows * 9 / 10, 6), rows);
@@ -303,7 +272,6 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     try drawBox(out, gpa, list, "Results");
     for (0..list.height -| 2) |line| {
         try moveTo(out, gpa, list.row + 1 + line, list.col + 1);
-        // The best match is at the bottom.
         const index = p.scroll + (p.height - 1 - line);
         if (index >= p.matches.items.len) {
             try out.appendNTimes(gpa, ' ', inner);
@@ -366,8 +334,6 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     return .{ prompt.row + 1, prompt.col + 1 + used - left };
 }
 
-/// Draw the completion menu next to the cursor line `row`, with the labels
-/// lined up with the word at `col`. `height` is that of the text area.
 fn renderCompletion(
     c: *Completion,
     out: *std.ArrayList(u8),
@@ -444,13 +410,11 @@ fn moveTo(out: *std.ArrayList(u8), gpa: Allocator, row: usize, col: usize) !void
     try out.print(gpa, "\x1b[{d};{d}H", .{ row, col });
 }
 
-/// Draw `text` cut or padded to exactly `width` cells.
 fn drawPadded(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, width: usize) !void {
     try drawText(out, gpa, text, 0, width);
     try out.appendNTimes(gpa, ' ', width -| textWidth(text));
 }
 
-/// Draw one line of the results, with the matched characters highlighted.
 fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, is_selected: bool, width: usize) !void {
     const item = p.items.items[index];
     var buf: [256]usize = undefined;
@@ -458,14 +422,12 @@ fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, i
     switch (p.source) {
         .files, .locations, .grep => return drawMatch(out, gpa, item, positions, width),
         .problems => |s| {
-            // The sign and position, then the message.
             const problem = s.list[index];
             var place: [64]u8 = undefined;
             const text = try std.fmt.bufPrint(&place, "{c} {d: >4}:{d: >2}", .{
                 problem.severity.sign(), problem.line + 1, problem.column + 1,
             });
             const place_width = @min(@max(text.len, 10), width);
-            // A color would end the inverse video of the selected line.
             if (!is_selected) try out.appendSlice(gpa, problem.severity.code());
             try drawPadded(out, gpa, text, place_width);
             if (!is_selected) try out.appendSlice(gpa, "\x1b[m");
@@ -476,7 +438,6 @@ fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, i
         .symbols => {},
     }
 
-    // Two columns: the name and, in lower case, the kind.
     const name, const kind = Picker.splitSymbol(item);
     const name_width = @min(symbol_width, width);
     try drawMatch(out, gpa, name, positions, name_width);
@@ -489,13 +450,11 @@ fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, i
         .Variable, .EnumMember => .none,
     };
     var lower: [16]u8 = undefined;
-    // A color would end the inverse video of the selected line.
     if (!is_selected) try out.appendSlice(gpa, style.code());
     try drawPadded(out, gpa, std.ascii.lowerString(&lower, kind), width - name_width - 1);
     if (!is_selected) try out.appendSlice(gpa, syntax.Style.none.code());
 }
 
-/// Like drawPadded, but highlights the bytes at `positions`.
 fn drawMatch(out: *std.ArrayList(u8), gpa: Allocator, file: []const u8, positions: []const usize, width: usize) !void {
     var i: usize = 0;
     var col: usize = 0;
@@ -596,7 +555,6 @@ test "diagnostics are shown" {
     const yellow = comptime Diagnostics.Severity.code(.warning);
     try std.testing.expect(mem.find(u8, out.items, red ++ "E \x1b[m  1 ab \x1b[m\x1b[4mcd\x1b[m" ++
         red ++ "     ■ bad\x1b[m\x1b[K") != null);
-    // Only the cursor line has its message.
     try std.testing.expect(mem.find(u8, out.items, yellow ++ "W \x1b[m\x1b[2m  1 \x1b[me\x1b[m\x1b[4mf\x1b[m\x1b[K") != null);
     try std.testing.expect(mem.find(u8, out.items, "hm") == null);
 
@@ -634,11 +592,10 @@ test "problems are listed" {
     const yellow = comptime Diagnostics.Severity.code(.warning);
     try std.testing.expect(mem.find(u8, out.items, "  " ++ yellow ++ "W    1: 4 \x1b[m▏odd") != null);
 
-    // The server may send news while the picker is open.
     ed.setDiagnostics(.init(.init(gpa), &.{}));
     try ed.feed('\r');
     try std.testing.expectEqual(7, ed.cursor);
-    try ed.feed(0x0f); // Ctrl-O
+    try ed.feed(0x0f);
     try std.testing.expectEqual(0, ed.cursor);
 }
 
@@ -679,7 +636,6 @@ test "relative line numbers" {
         "~\x1b[K\r\n"));
     try std.testing.expect(mem.find(u8, out.items, "\x1b[3;5H") != null);
 
-    // Too narrow for numbers.
     out.clearRetainingCapacity();
     try render(&ed, &out, gpa, 7, 8);
     try std.testing.expect(mem.startsWith(u8, out.items, "\x1b[?25l\x1b[Ha\x1b[K\r\n"));

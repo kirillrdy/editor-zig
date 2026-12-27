@@ -1,13 +1,9 @@
-//! Syntax highlighting. For Zig this uses the tokenizer from the standard
-//! library; for Nix see nix.zig.
-//! Categories follow nvim-treesitter, colors the kanagawa theme.
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Tag = std.zig.Token.Tag;
 const Nix = @import("nix.zig");
 
-/// Longer lines are generated data, not worth the time on every redraw.
 const max_line = 20_000;
 
 pub const Style = enum {
@@ -18,14 +14,11 @@ pub const Style = enum {
     number,
     boolean,
     constant,
-    /// null, undefined, u8, @intCast
     builtin,
     import,
     keyword,
-    /// and, or, orelse
     word_operator,
     @"return",
-    /// try, catch
     exception,
     function,
     type,
@@ -33,27 +26,26 @@ pub const Style = enum {
     operator,
     punctuation,
 
-    /// Escape sequence that turns the style on. "\x1b[m" turns it off.
     pub fn code(style: Style) []const u8 {
         return switch (style) {
             .none => "\x1b[m",
-            .comment => "\x1b[0;3;38;2;114;113;105m", // fujiGray
-            .string => "\x1b[0;38;2;152;187;108m", // springGreen
-            .escape => "\x1b[0;1;38;2;192;163;110m", // boatYellow2
-            .number => "\x1b[0;38;2;210;126;153m", // sakuraPink
-            .boolean => "\x1b[0;1;38;2;255;160;102m", // surimiOrange
-            .constant => "\x1b[0;38;2;255;160;102m", // surimiOrange
-            .builtin => "\x1b[0;38;2;127;180;202m", // springBlue
-            .import => "\x1b[0;38;2;228;104;118m", // waveRed
-            .keyword => "\x1b[0;3;38;2;149;127;184m", // oniViolet
-            .word_operator => "\x1b[0;1;38;2;192;163;110m", // boatYellow2
-            .@"return" => "\x1b[0;3;38;2;255;93;98m", // peachRed
-            .exception => "\x1b[0;1;38;2;255;93;98m", // peachRed
-            .function => "\x1b[0;38;2;126;156;216m", // crystalBlue
-            .type => "\x1b[0;38;2;122;168;159m", // waveAqua2
-            .member => "\x1b[0;38;2;230;195;132m", // carpYellow
-            .operator => "\x1b[0;38;2;192;163;110m", // boatYellow2
-            .punctuation => "\x1b[0;38;2;156;171;202m", // springViolet2
+            .comment => "\x1b[0;3;38;2;114;113;105m",
+            .string => "\x1b[0;38;2;152;187;108m",
+            .escape => "\x1b[0;1;38;2;192;163;110m",
+            .number => "\x1b[0;38;2;210;126;153m",
+            .boolean => "\x1b[0;1;38;2;255;160;102m",
+            .constant => "\x1b[0;38;2;255;160;102m",
+            .builtin => "\x1b[0;38;2;127;180;202m",
+            .import => "\x1b[0;38;2;228;104;118m",
+            .keyword => "\x1b[0;3;38;2;149;127;184m",
+            .word_operator => "\x1b[0;1;38;2;192;163;110m",
+            .@"return" => "\x1b[0;3;38;2;255;93;98m",
+            .exception => "\x1b[0;1;38;2;255;93;98m",
+            .function => "\x1b[0;38;2;126;156;216m",
+            .type => "\x1b[0;38;2;122;168;159m",
+            .member => "\x1b[0;38;2;230;195;132m",
+            .operator => "\x1b[0;38;2;192;163;110m",
+            .punctuation => "\x1b[0;38;2;156;171;202m",
         };
     }
 };
@@ -70,8 +62,6 @@ pub const Language = enum {
     }
 };
 
-/// Highlights line by line, from the start of the text. Holds buffers that are
-/// reused.
 pub const Highlighter = struct {
     language: Language,
     nix: Nix = .{},
@@ -83,16 +73,12 @@ pub const Highlighter = struct {
         h.styles.deinit(gpa);
     }
 
-    /// Pass over lines that are not shown, but matter for the ones below.
     pub fn skip(h: *Highlighter, gpa: Allocator, lines: []const u8) Allocator.Error!void {
-        // No Zig token spans lines, so every line can be highlighted on its own.
         if (h.language != .nix) return;
         var it = mem.splitScalar(u8, lines, '\n');
         while (it.next()) |line| _ = try h.run(gpa, line);
     }
 
-    /// The style of each byte of `line`, valid until the next call. Empty if
-    /// the line is not highlighted.
     pub fn run(h: *Highlighter, gpa: Allocator, line: []const u8) Allocator.Error![]const Style {
         switch (h.language) {
             .none => return &.{},
@@ -104,7 +90,6 @@ pub const Highlighter = struct {
             },
         }
         if (line.len > max_line) return &.{};
-        // The tokenizer wants a terminating zero.
         const code = mem.trimEnd(u8, line, "\r");
         h.source.clearRetainingCapacity();
         try h.source.appendSlice(gpa, code);
@@ -123,7 +108,6 @@ fn highlight(line: [:0]const u8, styles: []Style) void {
     var token = tokenizer.next();
     while (true) {
         const start = @min(token.loc.start, line.len);
-        // Ordinary comments are not tokens, only gaps between them.
         if (mem.find(u8, line[end..start], "//")) |i| {
             @memset(styles[end + i ..], .comment);
             return;
@@ -148,7 +132,6 @@ fn tokenStyle(tag: Tag, text: []const u8, before: Tag, after: Tag) Style {
         .string_literal, .multiline_string_literal_line, .char_literal => .string,
         .number_literal => .number,
         .doc_comment, .container_doc_comment => .comment,
-        // Unfinished strings, and comments that contain tabs.
         .invalid => if (mem.startsWith(u8, text, "//"))
             .comment
         else if (mem.startsWith(u8, text, "\"") or mem.startsWith(u8, text, "'"))
@@ -167,11 +150,11 @@ fn tokenStyle(tag: Tag, text: []const u8, before: Tag, after: Tag) Style {
 }
 
 fn identifierStyle(name: []const u8, before: Tag, after: Tag) Style {
-    if (name[0] == '@') return .none; // @"quoted"
+    if (name[0] == '@') return .none;
     if (after == .l_paren) return .function;
     if (before != .period) {
         if (mem.eql(u8, name, "true") or mem.eql(u8, name, "false")) return .boolean;
-        if (std.zig.primitives.isPrimitive(name)) return .builtin; // also null, undefined
+        if (std.zig.primitives.isPrimitive(name)) return .builtin;
         if (mem.eql(u8, name, "_")) return .builtin;
     }
     const letters = mem.trimStart(u8, name, "_");
@@ -198,8 +181,6 @@ fn markEscapes(text: []const u8, styles: []Style) void {
     }
 }
 
-/// `expected` has one letter per byte of `line`: the start of the style's
-/// name, with capitals for the less common ones, and a space for `.none`.
 fn expectStyles(line: []const u8, expected: []const u8) !void {
     var h: Highlighter = .{ .language = .zig };
     defer h.deinit(std.testing.allocator);
@@ -274,7 +255,6 @@ test "nix styles" {
         .{ "x.\"y z\".w = true;", "mpssssspm o BBBBp" },
         .{ "builtins.throw", "bbbbbbbbpXXXXX" },
     });
-    // Strings and comments over several lines, and code in strings.
     try expectNix(&.{
         .{ "a = ''", "m o ss" },
         .{ "  # \"x\" ${", "sssssssspp" },

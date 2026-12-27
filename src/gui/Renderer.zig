@@ -1,6 +1,3 @@
-//! Draws the grid and the cursor into the pixels of a window. The text is
-//! kept without the cursor, so that a frame of its animation only has to copy
-//! the lines where it is, and where it was.
 const Renderer = @This();
 
 const std = @import("std");
@@ -13,20 +10,14 @@ const config = @import("config.zig");
 
 gpa: Allocator,
 library: *Library,
-/// The text, without the cursor.
 pixels: []u32 = &.{},
 width: usize = 0,
 height: usize = 0,
-/// What `pixels` shows.
 cells: []Grid.Cell = &.{},
 rows: usize = 0,
 cols: usize = 0,
-/// Goes up with every change; zero is never used.
 clock: u64 = 1,
-/// When each line changed, preceded by when everything did. The lists of
-/// buffers have the same order, with zero for lines the cursor is on.
 versions: std.ArrayList(u64) = .empty,
-/// The same for what the window shows.
 shown: std.ArrayList(u64) = .empty,
 
 pub fn deinit(r: *Renderer) void {
@@ -36,7 +27,6 @@ pub fn deinit(r: *Renderer) void {
     r.shown.deinit(r.gpa);
 }
 
-/// Start over, for a new size of the window or the font.
 pub fn reset(r: *Renderer, width: usize, height: usize, rows: usize, cols: usize) !void {
     const pixels = try r.gpa.alloc(u32, width * height);
     r.gpa.free(r.pixels);
@@ -55,7 +45,6 @@ pub fn reset(r: *Renderer, width: usize, height: usize, rows: usize, cols: usize
     @memset(r.versions.items, r.clock);
 }
 
-/// Take over the lines that changed.
 pub fn update(r: *Renderer, grid: *const Grid) !void {
     for (0..r.rows) |y| {
         const new = grid.row(y);
@@ -111,14 +100,10 @@ fn drawRow(r: *Renderer, cells: []const Grid.Cell, y: usize) !void {
 
 pub const CursorView = struct {
     at: *const Cursor,
-    /// Only an outline shows where it is when others have the keyboard.
     focused: bool,
-    /// The cell under it, unless it is between characters.
     under: ?struct { x: usize, y: usize },
 };
 
-/// Bring a buffer up to date. Returns the first and last row of pixels that
-/// differ from what the window shows, or null if none do.
 pub fn present(r: *Renderer, b: *Buffer, cursor: CursorView) !?[2]usize {
     const m = r.library.metrics;
     const count = r.versions.items.len;
@@ -183,9 +168,7 @@ pub fn present(r: *Renderer, b: *Buffer, cursor: CursorView) !?[2]usize {
     return if (top < bottom) .{ top, bottom } else null;
 }
 
-/// The outline around the corners of the cursor.
 const Quad = struct {
-    /// Lines through two corners each: x, y and distance; positive inside.
     edges: [4][3]f32 = undefined,
     len: usize = 0,
     left: f32,
@@ -201,8 +184,6 @@ const Quad = struct {
             q.top = @min(q.top, p[1]);
             q.bottom = @max(q.bottom, p[1]);
         }
-        // Corners move independently and can end up inside of the others, so
-        // only lines with everything on one side count.
         for (points, 0..) |a, i| for (points, 0..) |b, j| {
             const dx = b[0] - a[0];
             const dy = b[1] - a[1];
@@ -227,18 +208,15 @@ const Quad = struct {
         return edge[0] * x + edge[1] * y + edge[2];
     }
 
-    /// How much of a pixel is inside, from 0 to 1.
     fn coverage(q: *const Quad, x: usize, y: usize) f32 {
         if (q.len < 3) return 0;
         const center_x = @as(f32, @floatFromInt(x)) + 0.5;
         const center_y = @as(f32, @floatFromInt(y)) + 0.5;
-        // Without this, sharp corners would reach too far.
         var least: f32 = @min(1, 0.5 + @min(center_x - q.left, q.right - center_x, center_y - q.top, q.bottom - center_y));
         for (q.edges[0..q.len]) |edge| least = @min(least, distance(edge, center_x, center_y) + 0.5);
         return @max(0, least);
     }
 
-    /// The pixels in a row which are inside by at least `depth`.
     fn span(q: *const Quad, y: usize, depth: f32, width: usize) [2]usize {
         const center_y = @as(f32, @floatFromInt(y)) + 0.5;
         if (@min(center_y - q.top, q.bottom - center_y) < depth) return .{ 0, 0 };
@@ -258,7 +236,6 @@ const Quad = struct {
     }
 };
 
-/// Nothing is drawn outside of its rows.
 const Canvas = struct {
     pixels: []u32,
     width: usize,
@@ -279,7 +256,6 @@ const Canvas = struct {
         for (@min(first, last)..last) |y| {
             const start, const end = q.span(y, -0.5, c.width);
             if (start >= end) continue;
-            // The middle needs no blending.
             var inner_start, var inner_end = q.span(y, 0.5, c.width);
             if (inner_start >= inner_end) {
                 inner_start = end;
@@ -292,7 +268,6 @@ const Canvas = struct {
         }
     }
 
-    /// `inside` limits it to the cursor.
     fn drawGlyph(c: Canvas, glyph: *const Library.Glyph, cell_left: usize, cell_top: usize, color: u24, inside: ?*const Quad) void {
         const m = glyph.mask;
         const left = @as(isize, @intCast(cell_left)) + m.left;
@@ -325,14 +300,12 @@ fn blend(pixel: *u32, color: u24, covered: f32) void {
 }
 
 fn mix(under: u24, color: u24, alpha: u8) u24 {
-    // Two channels at a time, with room for the products between them.
     const a: u32 = @as(u32, alpha) + (alpha >> 7);
     const red_blue = ((under & 0xFF00FF) * (256 - a) + (color & 0xFF00FF) * a) >> 8 & 0xFF00FF;
     const green = (@as(u32, under & 0xFF00) * (256 - a) + @as(u32, color & 0xFF00) * a) >> 8 & 0xFF00;
     return @truncate(red_blue | green);
 }
 
-/// Draws a pixel with premultiplied alpha over another.
 fn over(under: u24, p: [4]u8) u24 {
     const covered = mix(under, 0, p[3]);
     var out: u24 = 0;
@@ -346,14 +319,12 @@ fn over(under: u24, p: [4]u8) u24 {
 test "quads" {
     var pixels: [20 * 20]u32 = undefined;
     const canvas: Canvas = .{ .pixels = &pixels, .width = 20, .top = 0, .bottom = 20 };
-    // Whole pixels are filled exactly.
     @memset(&pixels, 0);
     canvas.fillQuad(.init(.{ .{ 3, 2 }, .{ 8, 2 }, .{ 8, 12 }, .{ 3, 12 } }), 0xFFFFFF);
     for (0..20) |y| for (0..20) |x| {
         const inside = x >= 3 and x < 8 and y >= 2 and y < 12;
         try std.testing.expectEqual(@as(u32, if (inside) 0xFFFFFF else 0), pixels[y * 20 + x]);
     };
-    // Any shape and place is safe, and has about the right area.
     var random: std.Random.DefaultPrng = .init(1);
     const rand = random.random();
     for (0..2000) |_| {

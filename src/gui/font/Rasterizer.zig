@@ -1,6 +1,3 @@
-//! Turns outlines into masks. Every line adds the area to its right to an
-//! accumulator, as in https://github.com/raphlinus/font-rs.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -22,7 +19,6 @@ lines: std.ArrayList([2]Point) = .empty,
 start: Point = .{ 0, 0 },
 at: Point = .{ 0, 0 },
 
-/// From font units, where y points up, to pixels, where it points down.
 pub const Transform = struct {
     scale: Point = .{ 1, 1 },
     origin: Point = .{ 0, 0 },
@@ -147,7 +143,6 @@ fn accumulate(area: []f32, stride: usize, height: usize, from: Point, to: Point)
             row[i] += d * (1 - middle);
             row[i + 1] += d * middle;
         } else {
-            // The area between the line and each pixel's right edge.
             const per_pixel = 1 / (x1 - x0);
             var area_before: f32 = 0;
             var covered_before: f32 = 0;

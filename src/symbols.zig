@@ -1,25 +1,17 @@
-//! Finds the declarations in Zig source, with the parser from the standard
-//! library. Reports the same symbols as the zls language server.
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const Ast = std.zig.Ast;
 
-/// Named like the kinds in the language server protocol.
 pub const Kind = enum { Function, Constant, Variable, Field, EnumMember, Method };
 
 pub const Symbol = struct {
-    /// Points into the source.
     name: []const u8,
     kind: Kind,
-    /// Where the name is in the source.
     offset: usize,
 };
 
-/// Symbols in source order; the caller owns the slice. Source with syntax
-/// errors gives whatever the parser could make sense of.
 pub fn find(gpa: Allocator, source: [:0]const u8) Allocator.Error![]Symbol {
-    // Offsets in the tree are 32 bits.
     if (source.len >= std.math.maxInt(u32)) return &.{};
     var tree: Ast = try .parse(gpa, source, .{ .mode = .zig });
     defer tree.deinit(gpa);
@@ -38,7 +30,6 @@ pub fn find(gpa: Allocator, source: [:0]const u8) Allocator.Error![]Symbol {
             try addMembers(gpa, &found, &tree, container.ast.members, kind);
             continue;
         }
-        // Function declarations contain a prototype, so this finds both.
         if (tree.nodeTag(node) == .fn_decl) continue;
         var proto_buf: [1]Ast.Node.Index = undefined;
         const proto = tree.fullFnProto(&proto_buf, node) orelse continue;
@@ -52,7 +43,6 @@ pub fn find(gpa: Allocator, source: [:0]const u8) Allocator.Error![]Symbol {
     return found.toOwnedSlice(gpa);
 }
 
-/// Add the variables, fields and tests directly inside a container.
 fn addMembers(
     gpa: Allocator,
     found: *std.ArrayList(Symbol),
@@ -84,14 +74,12 @@ fn add(gpa: Allocator, found: *std.ArrayList(Symbol), tree: *const Ast, token: A
     switch (tree.tokenTag(token)) {
         .identifier => {},
         .string_literal => {
-            // Drop the quotes, unless that leaves outer blanks or nothing.
             const inner = name[1 .. name.len - 1];
             const trimmed = mem.trim(u8, inner, &std.ascii.whitespace);
             if (inner.len > 0 and inner.len == trimmed.len) name = inner;
         },
         else => return,
     }
-    // tokenSlice points into tree.source, which is the caller's source.
     try found.append(gpa, .{ .name = name, .kind = kind, .offset = offset });
 }
 
@@ -151,7 +139,6 @@ test "broken source is safe" {
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
     for (0..300) |_| {
-        // Cut a random piece out.
         const a = random.uintLessThan(usize, whole.len);
         const b = @min(whole.len, a + random.uintLessThan(usize, 200));
         const source = try mem.concatWithSentinel(gpa, u8, &.{ whole[0..a], whole[b..] }, 0);

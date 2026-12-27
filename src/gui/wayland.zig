@@ -1,6 +1,3 @@
-//! Speaks the Wayland protocol to show a window. Numbers of requests and
-//! events are in the order of the protocols' XML files.
-
 const std = @import("std");
 const Keymap = @import("Keymap.zig");
 const Allocator = std.mem.Allocator;
@@ -13,22 +10,18 @@ pub const Event = union(enum) {
     frame,
     close,
     focus: bool,
-    /// These come in order with the keys, as many can arrive at once. The keymap is for the receiver to free.
     keymap: Keymap,
     modifiers: struct { active: Keymap.Modifiers, layout: u32 },
-    /// Keys use the numbers of the keymap.
     key: struct { code: u32, pressed: bool },
     pointer: struct { x: f32, y: f32 },
     pointer_left,
     button: struct { code: u32, pressed: bool },
     scroll: struct { clicks: f32, pixels: f32 },
-    /// Another program wants what we copied.
     send: struct { fd: posix.fd_t, selection: Selection },
 };
 
 pub const Selection = enum(u1) { clipboard, primary };
 
-/// As numbered by the cursor shape protocol.
 pub const Cursor = enum(u32) { pointer = 4, text = 9 };
 
 pub const Buffer = struct {
@@ -37,7 +30,6 @@ pub const Buffer = struct {
     width: usize,
     height: usize,
     busy: bool = false,
-    /// What each row shows, kept by the renderer.
     rows: std.ArrayList(u64) = .empty,
 
     pub fn pixels(b: *Buffer) []u32 {
@@ -47,7 +39,6 @@ pub const Buffer = struct {
 
 const text_types = [_][]const u8{ "text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING", "TEXT" };
 
-/// What another program offers to paste.
 const Offer = struct { id: u32, text_type: ?usize = null };
 
 const SelectionState = struct {
@@ -55,12 +46,10 @@ const SelectionState = struct {
     device: u32 = 0,
     source: u32 = 0,
     offer: ?Offer = null,
-    /// Offers are announced before we hear what they are for.
     announced: ?Offer = null,
     copied: []const u8 = "",
 };
 
-/// The clipboard and the primary selection have the same requests in different places.
 const Requests = struct { set_selection: u16, destroy_source: u16, receive: u16, destroy_offer: u16 };
 
 fn requestsOf(s: Selection) Requests {
@@ -100,27 +89,21 @@ pub const Window = struct {
     pointer: u32 = 0,
     keyboard: u32 = 0,
     cursor_device: u32 = 0,
-    /// Of the pointer entering, while it is in the window.
     enter_serial: ?u32 = null,
-    /// Unknown when the pointer has just entered.
     cursor: ?Cursor = null,
     frame_callback: u32 = 0,
 
     buffers: std.ArrayList(*Buffer) = .empty,
-    /// In logical pixels.
     width: u32,
     height: u32,
     pending_width: u32 = 0,
     pending_height: u32 = 0,
-    /// In 120ths.
     scale: u32 = 120,
     configured: bool = false,
     closed: bool = false,
 
-    /// Keys to repeat per second, after a delay in milliseconds.
     repeat_rate: u32 = 25,
     repeat_delay: u32 = 600,
-    /// Of the last input, which allows us to copy.
     serial: u32 = 0,
     axis_pixels: f32 = 0,
     axis_clicks: f32 = 0,
@@ -146,7 +129,7 @@ pub const Window = struct {
         try w.setTitle(app_id);
         if (w.decoration_manager != 0) {
             const decoration = try w.create(w.decoration_manager, 1, .{w.toplevel});
-            try w.request(decoration, 1, .{@as(u32, 2)}); // Drawn by the compositor.
+            try w.request(decoration, 1, .{@as(u32, 2)});
         }
         if (w.scale_manager != 0 and w.viewporter != 0) {
             w.fractional_scale = try w.create(w.scale_manager, 1, .{w.surface});
@@ -162,7 +145,6 @@ pub const Window = struct {
     }
 
     fn connect(environ: *const std.process.Environ.Map) !posix.fd_t {
-        // A compositor may pass an open connection.
         if (environ.get("WAYLAND_SOCKET")) |number| return std.fmt.parseInt(posix.fd_t, number, 10) catch error.NoWaylandDisplay;
         const name = environ.get("WAYLAND_DISPLAY") orelse "wayland-0";
         var address: linux.sockaddr.un = .{ .path = @splat(0) };
@@ -212,7 +194,6 @@ pub const Window = struct {
         w.cursor = cursor;
     }
 
-    /// Of the pixels in a buffer.
     pub fn pixelSize(w: *const Window) [2]usize {
         return .{ w.toPixels(w.width), w.toPixels(w.height) };
     }
@@ -221,9 +202,6 @@ pub const Window = struct {
         return @max(1, (v * w.scale + 60) / 120);
     }
 
-    // Drawing
-
-    /// A buffer to draw on, unless it is too early for the next frame.
     pub fn acquire(w: *Window) !?*Buffer {
         if (w.frame_callback != 0) return null;
         const width, const height = w.pixelSize();
@@ -257,7 +235,6 @@ pub const Window = struct {
         const opened = linux.memfd_create("terminal-frame", linux.MFD.CLOEXEC);
         if (linux.errno(opened) != .SUCCESS) return error.OutOfMemory;
         const fd: posix.fd_t = @intCast(opened);
-        // The queue owns the file from here on.
         w.out_fds.append(w.gpa, fd) catch |err| {
             _ = linux.close(fd);
             return err;
@@ -276,7 +253,6 @@ pub const Window = struct {
         return b;
     }
 
-    /// Shows a buffer, in which only some rows of pixels are new.
     pub fn present(w: *Window, b: *Buffer, top: usize, bottom: usize) !void {
         b.busy = true;
         if (w.viewport != 0) {
@@ -287,8 +263,6 @@ pub const Window = struct {
         w.frame_callback = try w.create(w.surface, 3, .{});
         try w.request(w.surface, 6, .{});
     }
-
-    // Copying and pasting
 
     pub fn copy(w: *Window, which: Selection, text: []const u8) !void {
         const s = &w.selections[@backingInt(which)];
@@ -303,7 +277,6 @@ pub const Window = struct {
         try w.request(s.device, r.set_selection, .{ s.source, w.serial });
     }
 
-    /// Returns a file from which the text can be read, once it arrives.
     pub fn paste(w: *Window, which: Selection) !?posix.fd_t {
         const s = &w.selections[@backingInt(which)];
         const offer = s.offer orelse return null;
@@ -319,15 +292,12 @@ pub const Window = struct {
         return pipe[0];
     }
 
-    // The connection
-
     fn newId(w: *Window) !u32 {
         if (w.free_ids.pop()) |id| return id;
         defer w.next_id += 1;
         return w.next_id;
     }
 
-    /// Sends a request whose first argument is a new object.
     fn create(w: *Window, object: u32, opcode: u16, args: anytype) !u32 {
         const id = try w.newId();
         try w.request(object, opcode, .{id} ++ args);
@@ -404,7 +374,6 @@ pub const Window = struct {
         try w.receive();
     }
 
-    /// Reads what has arrived and adds to `events`.
     pub fn receive(w: *Window) !void {
         try w.in.ensureUnusedCapacity(w.gpa, 16 * 1024);
         const space = w.in.unusedCapacitySlice();
@@ -532,7 +501,6 @@ pub const Window = struct {
         } else if (!try w.selectionEvent(object, opcode, args)) {
             for (w.buffers.items) |b| if (b.id == object) {
                 b.busy = false;
-                // Drawing may have been waiting for it.
                 try w.emit(.frame);
             };
         }
@@ -665,7 +633,6 @@ pub const Window = struct {
                 _ = try args.uint();
                 const code = try args.uint();
                 const state = try args.uint();
-                // XKB counts from 8, as X11 did.
                 if (state <= 1) try w.emit(.{ .key = .{ .code = code +| 8, .pressed = state == 1 } });
             },
             4 => {
@@ -687,7 +654,6 @@ pub const Window = struct {
             const chosen: u16 = if (which == .clipboard) 5 else 1;
             if (object == s.device) {
                 if (opcode == 0) {
-                    // It takes the place of one that was dragged over us.
                     if (s.announced) |old| try w.request(old.id, r.destroy_offer, .{});
                     s.announced = .{ .id = try args.uint() };
                 } else if (opcode == chosen) {

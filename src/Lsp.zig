@@ -1,7 +1,3 @@
-//! Language server client: runs the server for the current file, asks it for
-//! completions, definitions, references and implementations, and passes on the
-//! errors it finds. Never blocks: main.zig polls the pipes, and calls `receive`
-//! and `update`.
 const Lsp = @This();
 
 const std = @import("std");
@@ -19,21 +15,14 @@ const max_message = 256 * 1024 * 1024;
 
 gpa: Allocator,
 io: Io,
-/// Servers that could not be started, or died.
 failed: [servers.len]bool = @splat(false),
 
 server: ?usize = null,
 child: std.process.Child = undefined,
-/// The server answered `initialize`.
 ready: bool = false,
-/// Whether characters within a line count in bytes, or in UTF-16 units.
 utf8: bool = false,
-/// Whether the server can look up implementations. Many cannot, zls for one.
 implementations: bool = false,
-/// Whether the server wants to know about saves. Others may quit if told, like
-/// nil.
 saves: bool = false,
-/// Characters that ask for completions without waiting for a word.
 triggers: std.ArrayList(u8) = .empty,
 incoming: std.ArrayList(u8) = .empty,
 outgoing: std.ArrayList(u8) = .empty,
@@ -45,7 +34,6 @@ lookup_request: ?Request = null,
 
 const Server = struct {
     argv: []const []const u8,
-    /// Files that mark the top directory of a project.
     markers: []const []const u8,
 };
 
@@ -75,24 +63,18 @@ const languages = [_]Language{
 };
 
 const Document = struct {
-    /// As in the editor, to notice when it opens another file.
     path: []u8,
-    /// Null if no server handles the file.
     language: ?Language = null,
     uri: []u8 = &.{},
     opened: bool = false,
     version: i64 = 1,
-    /// The editor's edit count when the server last got the text.
     synced: usize = 0,
-    /// The editor's save count when the server was last told of one.
     saved: usize = 0,
 };
 
-/// A request that has not been answered yet.
 const Request = struct {
     id: i64,
     line: usize,
-    /// In units of the negotiated encoding.
     character: usize,
 };
 
@@ -115,13 +97,8 @@ fn freeDocument(lsp: *Lsp) void {
     lsp.document = null;
 }
 
-// ---------------------------------------------------------------- following the editor
-
-/// Bring the server up to date with the editor. Call after handling keys, and
-/// after `receive`.
 pub fn update(lsp: *Lsp, ed: *Editor) !void {
     try lsp.follow(ed);
-    // Always, because polling reports a pipe that has room until this is done.
     try lsp.flush(ed);
 }
 
@@ -137,7 +114,7 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         return;
     };
     if (ed.lookup_wanted) |lookup| try ed.say("Looking for the {t}...", .{lookup});
-    if (!lsp.ready) return; // requests wait
+    if (!lsp.ready) return;
     if (!doc.opened) {
         const text = try lsp.documentText(ed);
         defer lsp.gpa.free(text);
@@ -152,7 +129,6 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         doc.saved = ed.save_count;
         ed.completion_triggers = lsp.triggers.items;
     }
-    // While typing, only completions need the server to keep up.
     if (ed.mode != .insert) try lsp.syncText(ed);
     if (doc.saved != ed.save_count) {
         doc.saved = ed.save_count;
@@ -167,7 +143,6 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         try ed.say("{s} cannot find implementations", .{servers[lsp.server.?].argv[0]});
     }
     if (ed.lookup_wanted) |lookup| {
-        // Stays wanted until the answer; any key takes it back.
         if (lsp.lookup_request == null) lsp.lookup_request = switch (lookup) {
             .definition => try lsp.ask(ed, "textDocument/definition", null),
             .references => try lsp.ask(ed, "textDocument/references", .{ .includeDeclaration = true }),
@@ -209,8 +184,6 @@ fn switchTo(lsp: *Lsp, ed: *Editor, path: []const u8) !void {
     lsp.document.?.language = language;
 }
 
-/// Nearest directory above `path` with one of the server's markers. Without
-/// any, the directory of the file.
 fn findRoot(lsp: *Lsp, server: usize, path: []const u8) []const u8 {
     const parent = std.fs.path.dirname(path) orelse "/";
     var dir = parent;
@@ -225,8 +198,6 @@ fn findRoot(lsp: *Lsp, server: usize, path: []const u8) []const u8 {
     }
 }
 
-/// The text as it would be saved. Bytes that are not valid UTF-8 cannot be
-/// sent, so they are replaced, one for one to keep the positions right.
 fn documentText(lsp: *Lsp, ed: *const Editor) ![]u8 {
     const text = try mem.concat(lsp.gpa, u8, &.{ ed.text.items, if (ed.final_newline) "\n" else "" });
     var i: usize = 0;
@@ -242,7 +213,6 @@ fn documentText(lsp: *Lsp, ed: *const Editor) ![]u8 {
     return text;
 }
 
-/// Send the text if it changed.
 fn syncText(lsp: *Lsp, ed: *Editor) !void {
     const doc = &lsp.document.?;
     if (doc.synced == ed.edit_count) return;
@@ -258,7 +228,6 @@ fn syncText(lsp: *Lsp, ed: *Editor) !void {
 
 const ReferenceContext = struct { includeDeclaration: bool };
 
-/// Send a request about the text at the cursor. `context` is for references.
 fn ask(lsp: *Lsp, ed: *Editor, method: []const u8, context: ?ReferenceContext) !Request {
     try lsp.syncText(ed);
     const doc = &lsp.document.?;
@@ -282,8 +251,6 @@ fn ask(lsp: *Lsp, ed: *Editor, method: []const u8, context: ?ReferenceContext) !
     return request;
 }
 
-// ---------------------------------------------------------------- the process
-
 fn launch(lsp: *Lsp, server: usize, root: []const u8) !void {
     const gpa = lsp.gpa;
     lsp.child = try std.process.spawn(lsp.io, .{
@@ -300,7 +267,6 @@ fn launch(lsp: *Lsp, server: usize, root: []const u8) !void {
 
     const uri = try fileUri(gpa, root);
     defer gpa.free(uri);
-    // The answer has id 0.
     try lsp.send(.{
         .jsonrpc = "2.0",
         .id = 0,
@@ -337,7 +303,6 @@ fn stop(lsp: *Lsp) void {
     lsp.triggers.clearRetainingCapacity();
 }
 
-/// The server died or talks nonsense: go on without it.
 fn fail(lsp: *Lsp, ed: *Editor) !void {
     const server = lsp.server orelse return;
     lsp.failed[server] = true;
@@ -356,7 +321,6 @@ pub fn setNonBlocking(fd: posix.fd_t) !void {
     if (posix.errno(rc) != .SUCCESS) return error.Unexpected;
 }
 
-/// What to poll for. Entries with a negative descriptor are ignored by poll.
 pub fn pollFds(lsp: *const Lsp) [2]posix.pollfd {
     const running = lsp.server != null;
     return .{
@@ -377,7 +341,6 @@ fn notify(lsp: *Lsp, method: []const u8, params: anytype) !void {
     try lsp.send(.{ .jsonrpc = "2.0", .method = method, .params = params });
 }
 
-/// Queue a message; `flush` writes it.
 fn send(lsp: *Lsp, message: anytype) !void {
     const body = try std.json.Stringify.valueAlloc(lsp.gpa, message, .{ .emit_null_optional_fields = false });
     defer lsp.gpa.free(body);
@@ -385,7 +348,6 @@ fn send(lsp: *Lsp, message: anytype) !void {
     try lsp.outgoing.appendSlice(lsp.gpa, body);
 }
 
-/// Write as much as the pipe takes.
 fn flush(lsp: *Lsp, ed: *Editor) !void {
     var done: usize = 0;
     while (lsp.server != null and done < lsp.outgoing.items.len) {
@@ -401,7 +363,6 @@ fn flush(lsp: *Lsp, ed: *Editor) !void {
     try lsp.outgoing.replaceRange(lsp.gpa, 0, done, "");
 }
 
-/// Read what the server sent, and act on every complete message.
 pub fn receive(lsp: *Lsp, ed: *Editor) !void {
     while (lsp.server != null) {
         const space = try lsp.incoming.addManyAsSlice(lsp.gpa, 64 * 1024);
@@ -428,7 +389,6 @@ pub fn receive(lsp: *Lsp, ed: *Editor) !void {
 
 const Message = struct { body: []const u8, len: usize };
 
-/// The first message in `data`, or null if it is not complete yet.
 fn nextMessage(data: []const u8) !?Message {
     const end = mem.find(u8, data, "\r\n\r\n") orelse
         return if (data.len > 4096) error.InvalidHeader else null;
@@ -446,8 +406,6 @@ fn nextMessage(data: []const u8) !?Message {
     return .{ .body = data[start_of_body..][0..len], .len = start_of_body + len };
 }
 
-// ---------------------------------------------------------------- messages
-
 fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(lsp.gpa);
     var keep_arena = false;
@@ -456,11 +414,10 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
         .allocate = .alloc_always,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return, // skip what we cannot read
+        else => return,
     };
 
     const id = get(message, "id") orelse {
-        // Of the notifications, only this one matters to us.
         const method = string(message, "method") orelse return;
         if (!mem.eql(u8, method, "textDocument/publishDiagnostics")) return;
         const diagnostics = try lsp.parseDiagnostics(ed, get(message, "params") orelse return, &arena);
@@ -484,23 +441,19 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
         return;
     };
     const request = lsp.completion_request orelse return;
-    if (request.id != id.integer) return; // superseded by a newer request
+    if (request.id != id.integer) return;
     lsp.completion_request = null;
     const completion = try lsp.parseCompletion(ed, request, result, &arena);
     keep_arena = true;
     try ed.showCompletion(completion);
 }
 
-/// The result refers to `arena` and takes it over. Null if this is about
-/// another file or an older version of the text.
 fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.ArenaAllocator) !?Diagnostics {
     const doc = lsp.document orelse return null;
-    // Positions would be off. An answer to the newer text will follow.
     if (!doc.opened or doc.synced != ed.edit_count) return null;
     if (get(params, "version")) |version| {
         if (version == .integer and version.integer != doc.version) return null;
     }
-    // Compare paths, since servers may encode characters differently.
     const theirs = try uriPath(arena.allocator(), string(params, "uri") orelse return null) orelse return null;
     const ours = (try uriPath(arena.allocator(), doc.uri)).?;
     if (!mem.eql(u8, theirs, ours)) return null;
@@ -532,9 +485,6 @@ fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.Aren
     return .init(arena.*, items.items);
 }
 
-/// Jump to the place that was found, or let the user pick if there are more.
-/// `result` is a location, a list of them, or null. Returns whether `arena`
-/// was taken over.
 fn finishLookup(
     lsp: *Lsp,
     ed: *Editor,
@@ -561,12 +511,10 @@ fn finishLookup(
     var labels: std.ArrayList([]const u8) = .empty;
     const list = if (result == .array) result.array.items else (&result)[0..1];
     for (list) |value| {
-        // Some servers send the newer LocationLink.
         const uri = string(value, "uri") orelse string(value, "targetUri") orelse continue;
         const range = get(value, "range") orelse get(value, "targetSelectionRange") orelse continue;
         const at = position(get(range, "start")) orelse continue;
         const path = try uriPath(a, uri) orelse continue;
-        // Like Telescope, leave out the reference we are looking at.
         if (lookup == .references and at.line == current_line and mem.eql(u8, path, current_path)) continue;
 
         const entry = try files.getOrPut(a, path);
@@ -604,7 +552,6 @@ fn finishLookup(
 
 const File = struct { text: []const u8, starts: []const usize };
 
-/// Empty if the file cannot be read.
 fn readFile(lsp: *Lsp, arena: Allocator, path: []const u8) !File {
     const text = Io.Dir.cwd().readFileAlloc(lsp.io, path, arena, .limited(max_message)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -613,10 +560,8 @@ fn readFile(lsp: *Lsp, arena: Allocator, path: []const u8) !File {
     return .{ .text = text, .starts = try lineStarts(arena, text) };
 }
 
-/// Servers may wait for an answer to their requests, even if it says nothing.
 fn answer(lsp: *Lsp, id: Value, method: []const u8, message: Value) !void {
     if (mem.eql(u8, method, "workspace/configuration")) {
-        // One setting per item asked for.
         const params = get(message, "params") orelse .null;
         const count = array(get(params, "items")).len;
         const settings = try lsp.gpa.alloc(?bool, count);
@@ -631,7 +576,6 @@ fn initialized(lsp: *Lsp, result: Value) !void {
     const capabilities = get(result, "capabilities") orelse .null;
     const encoding = string(capabilities, "positionEncoding") orelse "utf-16";
     lsp.utf8 = mem.eql(u8, encoding, "utf-8");
-    // Either a boolean or options.
     lsp.implementations = switch (get(capabilities, "implementationProvider") orelse .null) {
         .bool => |b| b,
         .object => true,
@@ -641,7 +585,6 @@ fn initialized(lsp: *Lsp, result: Value) !void {
     const provider = get(capabilities, "completionProvider") orelse .null;
     lsp.triggers.clearRetainingCapacity();
     for (array(get(provider, "triggerCharacters"))) |trigger| {
-        // Blanks as triggers would open the menu all the time.
         if (trigger == .string and trigger.string.len == 1 and trigger.string[0] > ' ')
             try lsp.triggers.append(lsp.gpa, trigger.string[0]);
     }
@@ -651,9 +594,7 @@ fn initialized(lsp: *Lsp, result: Value) !void {
 
 fn wantsSaves(capabilities: Value) bool {
     const sync = get(capabilities, "textDocumentSync") orelse return false;
-    // Just a number is the old way to ask for everything, except for 0.
     if (sync == .integer) return sync.integer != 0;
-    // Either a boolean or options.
     return switch (get(sync, "save") orelse .null) {
         .bool => |b| b,
         .object => true,
@@ -661,7 +602,6 @@ fn wantsSaves(capabilities: Value) bool {
     };
 }
 
-/// The completions refer to `arena`, which the result takes over.
 fn parseCompletion(
     lsp: *Lsp,
     ed: *Editor,
@@ -673,7 +613,6 @@ fn parseCompletion(
     const word_start = ed.wordStart(ed.cursor);
     const line_start = ed.lineStart(ed.cursor);
 
-    // Either a list of items, or an object that has one.
     const source = array(if (result == .array) result else get(result, "items"));
     var items: std.ArrayList(Completion.Item) = try .initCapacity(arena.allocator(), source.len);
     for (source) |value| {
@@ -698,7 +637,6 @@ fn parseCompletion(
             const to = position(get(range, "end")) orelse continue;
             if (from.line != request.line or to.line != request.line) continue;
             item.insert = string(edit, "newText") orelse continue;
-            // Since the request only the word at the cursor can have changed.
             item.start = line_start + lsp.bytes(text[line_start..ed.cursor], from.character);
             item.after = lsp.bytes(text[ed.cursor..ed.lineEnd(ed.cursor)], to.character -| request.character);
         }
@@ -713,7 +651,6 @@ fn parseCompletion(
     };
 }
 
-/// CompletionItemKind, which counts from 1.
 const Kind = enum {
     Text,
     Method,
@@ -742,8 +679,6 @@ const Kind = enum {
     TypeParameter,
 };
 
-// ---------------------------------------------------------------- helpers
-
 fn get(value: Value, key: []const u8) ?Value {
     return if (value == .object) value.object.get(key) else null;
 }
@@ -770,8 +705,6 @@ fn position(value: ?Value) ?Position {
     };
 }
 
-/// UTF-16 units of the character that starts with `byte`, counting none for
-/// the bytes that continue it.
 fn utf16Units(byte: u8) usize {
     return switch (byte) {
         0x80...0xbf => 0,
@@ -780,7 +713,6 @@ fn utf16Units(byte: u8) usize {
     };
 }
 
-/// Length of `text` in the units of the negotiated encoding.
 fn units(lsp: *const Lsp, text: []const u8) usize {
     if (lsp.utf8) return text.len;
     var count: usize = 0;
@@ -788,7 +720,6 @@ fn units(lsp: *const Lsp, text: []const u8) usize {
     return count;
 }
 
-/// How many bytes of `text` the first `count` units take.
 fn bytes(lsp: *const Lsp, text: []const u8, count: usize) usize {
     if (lsp.utf8) return @min(count, text.len);
     var seen: usize = 0;
@@ -825,7 +756,6 @@ fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
     return uri.toOwnedSlice(gpa);
 }
 
-/// The path in a file URI, or null for any other.
 fn uriPath(gpa: Allocator, uri: []const u8) !?[]u8 {
     const encoded = mem.cutPrefix(u8, uri, "file://") orelse return null;
     if (encoded.len == 0 or encoded[0] != '/') return null;
@@ -833,8 +763,6 @@ fn uriPath(gpa: Allocator, uri: []const u8) !?[]u8 {
     defer gpa.free(path);
     return try gpa.dupe(u8, std.Uri.percentDecodeInPlace(path));
 }
-
-// ---------------------------------------------------------------- tests
 
 test nextMessage {
     const bytes_in = "Content-Length: 2\r\nContent-Type: x\r\n\r\n{}Content-Length: 5\r\n\r\n{";
@@ -907,7 +835,6 @@ test "definition response" {
                 \\{{"id":3,"result":[{{"uri":"file://{s}/{s}","range":{{"start":{{"line":1,"character":4}}}}}}]}}
             , .{ base, file });
             defer l.gpa.free(body);
-            // As update() does when the editor switches files.
             const full = try std.fs.path.join(l.gpa, &.{ base, std.fs.path.basename(e.path.?) });
             defer l.gpa.free(full);
             l.freeDocument();
@@ -921,17 +848,16 @@ test "definition response" {
             try l.handle(e, body);
         }
     };
-    try answers.give(&lsp, &ed, dir, "a"); // past the end of the line
+    try answers.give(&lsp, &ed, dir, "a");
     try std.testing.expectEqual(6, ed.cursor);
     try answers.give(&lsp, &ed, dir, "b");
     try std.testing.expect(mem.startsWith(u8, ed.text.items[ed.cursor..], "here"));
 
-    // Unsaved changes stay.
     for ("x") |k| try ed.feed(k);
     try answers.give(&lsp, &ed, dir, "a");
     try std.testing.expect(mem.endsWith(u8, ed.path.?, "b"));
     try ed.feed('u');
-    try ed.feed(0x0f); // Ctrl-O
+    try ed.feed(0x0f);
     try std.testing.expect(mem.endsWith(u8, ed.path.?, "a"));
     try std.testing.expectEqual(6, ed.cursor);
 
@@ -942,7 +868,6 @@ test "definition response" {
     );
     try std.testing.expectEqualStrings("No LSP Definitions found", ed.message.items);
 
-    // References: the one on the current line, the 2nd, is left out.
     const body = try std.fmt.allocPrint(gpa,
         \\{{"id":5,"result":[
         \\ {{"uri":"file://{0s}/a","range":{{"start":{{"line":0,"character":1}}}}}},
@@ -973,7 +898,7 @@ test "completion response" {
     for ([_]u21{ 'i', 'é', '.', 'f', 'o' }) |k| try ed.feed(k);
     try std.testing.expect(ed.completion_wanted);
     lsp.completion_request = .{ .id = 7, .line = 0, .character = 4 };
-    try ed.feed('o'); // typed while the server was busy
+    try ed.feed('o');
     try lsp.handle(&ed,
         \\{"id":6,"result":[{"label":"old"}]}
     );
@@ -1016,19 +941,16 @@ test "diagnostics" {
     try std.testing.expectEqual(10, items[0].end);
     try std.testing.expectEqual(12, items[1].start);
 
-    // They move along with the text, and undo.
     for ("ggOnew\x1b") |k| try ed.feed(k);
     try std.testing.expectEqual(11, ed.diagnostics.?.items[0].start);
     try ed.feed('u');
     try std.testing.expectEqual(7, ed.diagnostics.?.items[0].start);
 
-    // The text is newer than what the server saw.
     const none =
         \\{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///a%20b","diagnostics":[]}}
     ;
     try lsp.handle(&ed, none);
     try std.testing.expectEqual(2, ed.diagnostics.?.items.len);
-    // In insert mode, they wait.
     try ed.feed('i');
     lsp.document.?.synced = ed.edit_count;
     try lsp.handle(&ed, none);
@@ -1053,7 +975,7 @@ test "implementations need support" {
         .synced = ed.edit_count,
     };
     lsp.server = 2;
-    defer lsp.server = null; // there is no process to stop
+    defer lsp.server = null;
     try lsp.handle(&ed,
         \\{"id":0,"result":{"capabilities":{"implementationProvider":false}}}
     );

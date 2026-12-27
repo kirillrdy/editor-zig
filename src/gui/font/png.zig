@@ -1,23 +1,17 @@
-//! Decodes PNG images, other than interlaced ones.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Image = struct {
     width: usize,
     height: usize,
-    /// Red, green, blue, alpha.
     pixels: []const [4]u8,
-    /// From one row to the next, or 0 when it is the width.
     stride: usize = 0,
 
-    /// Shares the pixels.
     pub fn part(m: Image, x: usize, y: usize, width: usize, height: usize) Image {
         const stride = if (m.stride == 0) m.width else m.stride;
         return .{ .width = width, .height = height, .pixels = m.pixels[y * stride + x ..], .stride = stride };
     }
 
-    /// Averages the area under each new pixel. The result has premultiplied alpha.
     pub fn resized(m: Image, gpa: Allocator, width: usize, height: usize) Allocator.Error!Image {
         const pixels = try gpa.alloc([4]u8, width * height);
         const stride = if (m.stride == 0) m.width else m.stride;
@@ -100,7 +94,6 @@ pub fn decode(arena: Allocator, data: []const u8) Error!Image {
         unfilter(filter, row, above, channels * @max(1, depth / 8));
         for (pixels[y * width ..][0..width], 0..) |*out, x| {
             const s = row[x * channels * depth / 8 ..];
-            // Only the high byte of each channel matters.
             out.* = if (depth == 16) switch (channels) {
                 1 => .{ s[0], s[0], s[0], 255 },
                 2 => .{ s[0], s[0], s[0], s[2] },

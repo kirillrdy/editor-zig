@@ -1,5 +1,3 @@
-//! How many columns characters take. The tables come from Unicode 16.
-
 const std = @import("std");
 
 pub fn width(cp: u21) u2 {
@@ -8,12 +6,10 @@ pub fn width(cp: u21) u2 {
     return if (contains(&wide, cp)) 2 else 1;
 }
 
-/// Whether U+FE0F turns it into a colour picture.
 pub fn isEmoji(cp: u21) bool {
     return cp > 0xFF and contains(&emoji, cp);
 }
 
-/// Whether it is a colour picture without being asked to.
 pub fn isPicture(cp: u21) bool {
     return isEmoji(cp) and contains(&wide, cp);
 }

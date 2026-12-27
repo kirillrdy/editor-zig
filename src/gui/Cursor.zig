@@ -1,39 +1,30 @@
-//! Moves the cursor smoothly, like neovide does: each of its corners is on a
-//! spring, and those in front are faster, which stretches it into a trail.
 const Cursor = @This();
 
 const std = @import("std");
 const config = @import("config.zig");
 
-/// Top left, top right, bottom right, bottom left.
 corners: [4]Corner = @splat(.{}),
 target: Rect = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
 animating: bool = false,
 
-/// In pixels.
 pub const Rect = struct { x: f32, y: f32, width: f32, height: f32 };
 pub const Point = [2]f32;
 
 const Corner = struct {
     target: Point = .{ 0, 0 },
     springs: [2]Spring = @splat(.{}),
-    /// Seconds until it arrives.
     time: f32 = 0,
 };
 
-/// Critically damped, so that it never goes too far.
 const Spring = struct {
-    /// How far it still has to go.
     distance: f32 = 0,
     velocity: f32 = 0,
 
-    /// Returns whether it still moves.
     fn update(s: *Spring, dt: f32, time: f32) bool {
         if (time <= dt) {
             s.* = .{};
             return false;
         }
-        // 2% of the way is left after `time`.
         const omega = 4 / time;
         const a = s.distance;
         const b = a * omega + s.velocity;
@@ -55,14 +46,12 @@ fn cornersOf(r: Rect) [4]Point {
     };
 }
 
-/// Be there at once.
 pub fn jump(c: *Cursor, target: Rect) void {
     c.target = target;
     c.animating = false;
     for (&c.corners, cornersOf(target)) |*corner, point| corner.* = .{ .target = point };
 }
 
-/// Start to move there. `cell` is the size of a character.
 pub fn moveTo(c: *Cursor, target: Rect, cell: Point) void {
     if (std.meta.eql(target, c.target)) return;
     const dx = target.x - c.target.x;
@@ -71,11 +60,9 @@ pub fn moveTo(c: *Cursor, target: Rect, cell: Point) void {
     c.target = target;
     c.animating = true;
 
-    // How far each corner is to the front, from -1 to 1.
     var front: [4]f32 = undefined;
     var most: f32 = 0;
     for (&front, [4]Point{ .{ -1, -1 }, .{ 1, -1 }, .{ 1, 1 }, .{ -1, 1 } }) |*f, side| {
-        // In characters, or else the height would count for more.
         f.* = side[0] * dx / cell[0] + side[1] * dy / cell[1];
         most = @max(most, @abs(f.*));
     }
@@ -91,7 +78,6 @@ pub fn moveTo(c: *Cursor, target: Rect, cell: Point) void {
     }
 }
 
-/// Go on for `dt` seconds.
 pub fn update(c: *Cursor, dt: f32) void {
     c.animating = false;
     for (&c.corners) |*corner| for (&corner.springs) |*spring| {
@@ -121,7 +107,6 @@ test "a jump leaves a trail and arrives" {
     for (0..60) |frame| {
         c.update(1.0 / 60.0);
         const p = c.positions();
-        // The front is there first; the back follows, and never overshoots.
         try std.testing.expectEqual(510, p[1][0]);
         try std.testing.expectEqual(p[0][0], p[3][0]);
         try std.testing.expect(p[0][0] >= previous and p[0][0] <= 500);

@@ -1,5 +1,3 @@
-//! Searches files with ripgrep for the picker. Never blocks: main.zig polls the
-//! pipe, and calls `receive` and `update`.
 const Grep = @This();
 
 const std = @import("std");
@@ -16,7 +14,6 @@ const max_results = 10_000;
 
 gpa: Allocator,
 io: Io,
-/// The search that is running.
 child: ?std.process.Child = null,
 incoming: std.ArrayList(u8) = .empty,
 
@@ -48,7 +45,6 @@ fn searchPicker(ed: *Editor) ?*Picker {
     return if (picker.source == .grep) picker else null;
 }
 
-/// Start a search if the picker needs one, and stop one that it does not.
 pub fn update(grep: *Grep, ed: *Editor) !void {
     const picker = searchPicker(ed) orelse return grep.stop();
     const source = &picker.source.grep;
@@ -79,7 +75,6 @@ fn launch(grep: *Grep, pattern: []const u8, regex: bool) !void {
             "--smart-case",    if (regex) "--no-fixed-strings" else "--fixed-strings",
             "--",              pattern,
         },
-        // Not a pipe, which rg would search instead of the files.
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .ignore,
@@ -87,12 +82,10 @@ fn launch(grep: *Grep, pattern: []const u8, regex: bool) !void {
     try Lsp.setNonBlocking(grep.child.?.stdout.?.handle);
 }
 
-/// Pass on what rg has found so far.
 pub fn receive(grep: *Grep, ed: *Editor) !void {
     const picker = searchPicker(ed) orelse return grep.stop();
     const child = if (grep.child) |*c| c else return;
     var done = false;
-    // Not everything at once, so that keys are still handled in between.
     for (0..16) |_| {
         const space = try grep.incoming.addManyAsSlice(grep.gpa, 64 * 1024);
         const result = posix.read(child.stdout.?.handle, space);
@@ -115,11 +108,9 @@ pub fn receive(grep: *Grep, ed: *Editor) !void {
     }
 }
 
-/// Move complete lines to the picker. Returns whether it has enough.
 fn passOn(grep: *Grep, picker: *Picker) !bool {
     const bytes = grep.incoming.items;
     const len = if (mem.findScalarLast(u8, bytes, '\n')) |i| i + 1 else 0;
-    // Even without results: the search may have ended.
     const source = &picker.source.grep;
     if (source.stale and (len > 0 or bytes.len == 0)) picker.clearResults();
     var lines = mem.splitScalar(u8, bytes[0..len], '\n');
@@ -136,7 +127,6 @@ fn passOn(grep: *Grep, picker: *Picker) !bool {
     return source.truncated;
 }
 
-/// Null for anything that is not a match, such as notes about binary files.
 fn parse(line: []const u8) ?Picker.Result {
     const path, const rest = mem.cutScalar(u8, line, 0) orelse return null;
     const line_number, const rest2 = mem.cutScalar(u8, rest, ':') orelse return null;
@@ -168,7 +158,6 @@ test "results reach the picker" {
     for ("Lab") |k| try ed.feed(k);
     const picker = &ed.picker.?;
 
-    // Half a line waits for the rest.
     try grep.incoming.appendSlice(gpa, "x\x001:1:a.b\ny\x002:3:  a\xffb \r\nz\x00");
     try std.testing.expect(!try grep.passOn(picker));
     try std.testing.expectEqual(2, picker.matches.items.len);
@@ -180,7 +169,6 @@ test "results reach the picker" {
     try std.testing.expectEqual(1, picker.selected);
     _ = try picker.preview();
 
-    // A new search replaces the results only once it has any, or ends.
     try ed.feed('c');
     try grep.incoming.appendSlice(gpa, "q");
     _ = try grep.passOn(picker);
@@ -189,7 +177,6 @@ test "results reach the picker" {
     _ = try grep.passOn(picker);
     try std.testing.expectEqual(0, picker.matches.items.len);
 
-    // Enter waits for the new results.
     for ("d\r") |k| try ed.feed(k);
     try std.testing.expect(ed.picker != null and picker.source.grep.accept_first);
     try ed.feed('e');

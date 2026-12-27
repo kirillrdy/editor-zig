@@ -1,8 +1,5 @@
-//! Turns raw terminal bytes into keys.
 const std = @import("std");
 
-/// A key is a Unicode codepoint, or one of the constants below, which sit
-/// above the Unicode range.
 pub const Key = u21;
 
 pub const none: Key = 0x110000;
@@ -15,7 +12,6 @@ pub const end: Key = 0x110006;
 pub const page_up: Key = 0x110007;
 pub const page_down: Key = 0x110008;
 pub const delete: Key = 0x110009;
-/// Pasted text comes between these two.
 pub const paste_start: Key = 0x11000a;
 pub const paste_end: Key = 0x11000b;
 
@@ -29,8 +25,6 @@ pub fn ctrl(comptime c: u8) Key {
 
 pub const Parsed = struct { key: Key, len: usize };
 
-/// Parse one key from the front of `bytes`. Returns null if `bytes` could be
-/// the start of a longer sequence, so the caller should wait for more input.
 pub fn parse(bytes: []const u8) ?Parsed {
     if (bytes.len == 0) return null;
     if (bytes[0] == 0x1b) return parseEscape(bytes);
@@ -53,7 +47,7 @@ fn parseEscape(bytes: []const u8) ?Parsed {
         },
         '[' => {
             for (bytes[2..], 2..) |c, i| switch (c) {
-                0x20...0x3f => {}, // parameter and intermediate bytes
+                0x20...0x3f => {},
                 0x40...0x7e => return .{
                     .key = if (c == '~') tildeKey(bytes[2..i]) else letterKey(c),
                     .len = i + 1,

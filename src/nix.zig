@@ -1,31 +1,21 @@
-//! Finds the parts of Nix source for syntax highlighting. Strings and comments
-//! can span lines, and strings can contain code, so unlike for Zig the lines
-//! must be read in order.
 const Nix = @This();
 
 const std = @import("std");
 const mem = std.mem;
 const Style = @import("syntax.zig").Style;
 
-/// What we are inside of, innermost last. Deeper nesting than fits is ignored,
-/// which only makes the colors wrong.
 stack: [32]Context = undefined,
 depth: usize = 0,
 in_comment: bool = false,
 
 const Context = union(enum) {
-    /// "..."
     string,
-    /// ''...''
     indented,
-    /// ${...}, with the number of braces that are open in it.
     code: usize,
 };
 
 const Token = struct { end: usize, style: Style };
 
-/// Go on to the next line, which comes without its newline. `styles` is as
-/// long as `line`.
 pub fn highlight(nix: *Nix, line: []const u8, styles: []Style) void {
     var i: usize = 0;
     while (i < line.len) {
@@ -61,7 +51,6 @@ fn inString(nix: *Nix, line: []const u8, i: usize, indented: bool) Token {
         nix.push(.{ .code = 0 });
         return .{ .end = i + 2, .style = .punctuation };
     }
-    // The second one does not start an interpolation.
     if (mem.startsWith(u8, rest, "$$")) return .{ .end = i + 2, .style = .string };
     if (indented and mem.startsWith(u8, rest, "''")) {
         const escape: usize = switch (if (rest.len > 2) rest[2] else 0) {
@@ -133,7 +122,6 @@ fn inCode(nix: *Nix, line: []const u8, i: usize) Token {
 }
 
 fn memberStyle(name: []const u8) Style {
-    // As in `builtins.throw`.
     return switch (names.get(name) orelse .member) {
         .exception => .exception,
         else => .member,
@@ -187,7 +175,6 @@ fn nameLength(text: []const u8) usize {
     return text.len;
 }
 
-/// Whether `text` starts with the left side of a binding, like `a.b."c" =`.
 fn isAssigned(text: []const u8) bool {
     var i: usize = 0;
     while (true) {
@@ -210,8 +197,6 @@ fn isPathChar(c: u8) bool {
     };
 }
 
-/// Length of a path like ./a, ../a, /a, ~/a or a/b, or 0. Stops at an
-/// interpolation.
 fn pathLength(text: []const u8) usize {
     var i: usize = 0;
     if (text[0] == '~') i = 1 else while (i < text.len and isPathChar(text[i])) i += 1;
@@ -220,14 +205,12 @@ fn pathLength(text: []const u8) usize {
         i += 1;
         const start = i;
         while (i < text.len and isPathChar(text[i])) i += 1;
-        // A slash without a name is division, or the // operator.
         if (i == start and !mem.startsWith(u8, text[i..], "${")) break;
         length = i;
     }
     return length;
 }
 
-/// Length of a path like <nixpkgs/lib>, or 0.
 fn searchPathLength(text: []const u8) usize {
     if (text[0] != '<') return 0;
     var i: usize = 1;
@@ -235,7 +218,6 @@ fn searchPathLength(text: []const u8) usize {
     return if (i > 1 and i < text.len and text[i] == '>') i + 1 else 0;
 }
 
-/// Length of a URL without quotes, or 0.
 fn urlLength(text: []const u8) usize {
     if (!std.ascii.isAlphabetic(text[0])) return 0;
     var i: usize = 0;

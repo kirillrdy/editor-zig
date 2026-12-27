@@ -1,12 +1,8 @@
-//! Boxes, blocks and other characters which must touch their neighbours, so
-//! they are drawn to fit the cell instead of taken from a font.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Mask = @import("Rasterizer.zig").Mask;
 const Metrics = @import("Library.zig").Metrics;
 
-/// Null if it is not one of these characters.
 pub fn draw(gpa: Allocator, cp: u21, metrics: Metrics) Allocator.Error!?Mask {
     switch (cp) {
         0x2500...0x259F, 0x2800...0x28FF, 0xE0B0...0xE0B3, 0x1FB00...0x1FB3B => {},
@@ -25,18 +21,16 @@ pub fn draw(gpa: Allocator, cp: u21, metrics: Metrics) Allocator.Error!?Mask {
     return .{ .width = metrics.width, .height = metrics.height, .coverage = coverage };
 }
 
-/// The weight of the lines to the left, right, top and bottom:
-/// 0 for none, 1 for light, 2 for heavy and 3 for double.
 const boxes = blk: {
     const digits =
-        "1100 2200 0011 0022 0000 0000 0000 0000 0000 0000 0000 0000 0101 0201 0102 0202 " ++ // 2500
-        "1001 2001 1002 2002 0110 0210 0120 0220 1010 2010 1020 2020 0111 0211 0121 0112 " ++ // 2510
-        "0122 0221 0212 0222 1011 2011 1021 1012 1022 2021 2012 2022 1101 2101 1201 2201 " ++ // 2520
-        "1102 2102 1202 2202 1110 2110 1210 2210 1120 2120 1220 2220 1111 2111 1211 2211 " ++ // 2530
-        "1121 1112 1122 2121 1221 2112 1212 2221 2212 2122 1222 2222 0000 0000 0000 0000 " ++ // 2540
-        "3300 0033 0301 0103 0303 3001 1003 3003 0310 0130 0330 3010 1030 3030 0311 0133 " ++ // 2550
-        "0333 3011 1033 3033 3301 1103 3303 3310 1130 3330 3311 1133 3333 0000 0000 0000 " ++ // 2560
-        "0000 0000 0000 0000 1000 0010 0100 0001 2000 0020 0200 0002 1200 0012 2100 0021 "; // 2570
+        "1100 2200 0011 0022 0000 0000 0000 0000 0000 0000 0000 0000 0101 0201 0102 0202 " ++
+        "1001 2001 1002 2002 0110 0210 0120 0220 1010 2010 1020 2020 0111 0211 0121 0112 " ++
+        "0122 0221 0212 0222 1011 2011 1021 1012 1022 2021 2012 2022 1101 2101 1201 2201 " ++
+        "1102 2102 1202 2202 1110 2110 1210 2210 1120 2120 1220 2220 1111 2111 1211 2211 " ++
+        "1121 1112 1122 2121 1221 2112 1212 2221 2212 2122 1222 2222 0000 0000 0000 0000 " ++
+        "3300 0033 0301 0103 0303 3001 1003 3003 0310 0130 0330 3010 1030 3030 0311 0133 " ++
+        "0333 3011 1033 3033 3301 1103 3303 3310 1130 3330 3311 1133 3333 0000 0000 0000 " ++
+        "0000 0000 0000 0000 1000 0010 0100 0001 2000 0020 0200 0002 1200 0012 2100 0021 ";
     var out: [128][4]u2 = undefined;
     for (&out, 0..) |*o, i| for (o, 0..) |*w, k| {
         w.* = @intCast(digits[i * 5 + k] - '0');
@@ -55,7 +49,6 @@ const Canvas = struct {
         for (@min(top, c.height)..@min(bottom, c.height)) |y| @memset(c.coverage[y * c.width ..][@min(left, c.width)..@min(right, c.width)], value);
     }
 
-    /// Between fractions of the cell.
     fn fillPart(c: *Canvas, left: f32, top: f32, right: f32, bottom: f32) void {
         c.fill(scaled(c.width, left), scaled(c.height, top), scaled(c.width, right), scaled(c.height, bottom), 255);
     }
@@ -77,7 +70,6 @@ const Canvas = struct {
         const arms = boxes[cp - 0x2500];
         const x = (c.width - @min(t, c.width)) / 2;
         const y = (c.height - @min(t, c.height)) / 2;
-        // Draw double lines as thick ones, then cut out their middle.
         for ([_]bool{ true, false }) |outer| for (arms, 0..) |weight, side| if (weight == 3) {
             const across = if (side < 2) @max(arms[2], arms[3]) == 3 else @max(arms[0], arms[1]) == 3;
             const thickness: usize = if (outer) 3 else 1;
@@ -87,7 +79,6 @@ const Canvas = struct {
             const others: [2]u2 = if (side < 2) arms[2..4].* else arms[0..2].*;
             const opposite = arms[side ^ 1];
             if (others[0] == 3 or others[1] == 3) {
-                // Stop at the near line only when the far one has no gap to fill.
                 const stops = opposite == 0 and others[0] != 0 and others[1] != 0;
                 if (stops) c.armTo(side, x, y, t) else c.arm(side, x, y, t, 1, 3, 255);
             } else {
@@ -98,8 +89,6 @@ const Canvas = struct {
         };
     }
 
-    /// A line from an edge to the middle and beyond, by half of `reach`. Sizes
-    /// are multiples of the line `t`, whose place in the middle is `x` and `y`.
     fn arm(c: *Canvas, side: usize, x: usize, y: usize, t: usize, thickness: usize, reach: usize, value: u8) void {
         const lx, const hx = span(x, t, if (side < 2) reach else thickness);
         const ly, const hy = span(y, t, if (side < 2) thickness else reach);
@@ -116,7 +105,6 @@ const Canvas = struct {
         return .{ at -| before, at + size * t - before };
     }
 
-    /// A light line from an edge to the nearest of two crossing lines.
     fn armTo(c: *Canvas, side: usize, x: usize, y: usize, t: usize) void {
         switch (side) {
             0 => c.fill(0, y, x, y + t, 255),
@@ -139,7 +127,6 @@ const Canvas = struct {
         }
     }
 
-    /// Draws all points nearer to a shape than half a line.
     fn stroke(c: *Canvas, shape: anytype) void {
         const half = @as(f32, @floatFromInt(c.line)) / 2;
         for (0..c.height) |y| for (c.coverage[y * c.width ..][0..c.width], 0..) |*out, x| {
@@ -150,10 +137,8 @@ const Canvas = struct {
     }
 
     const Arc = struct {
-        /// The middle of the lines which it connects.
         x: f32,
         y: f32,
-        /// Where those lines are.
         right: bool,
         down: bool,
         radius: f32,
@@ -209,14 +194,12 @@ const Canvas = struct {
             0x2594 => c.fillPart(0, 0, 1, 0.125),
             0x2595 => c.fillPart(0.875, 0, 1, 1),
             else => {
-                // Upper left, upper right, lower left, lower right.
                 const quadrants = [10]u4{ 0b0100, 0b1000, 0b0001, 0b1101, 0b1001, 0b0111, 0b1011, 0b0010, 0b0110, 0b1110 };
                 c.grid(quadrants[cp - 0x2596], 2);
             },
         }
     }
 
-    /// Two columns, whose cells are the bits from the lowest.
     fn grid(c: *Canvas, bits: u6, rows: f32) void {
         for (0..6) |i| if (bits >> @intCast(i) & 1 != 0) {
             const x: f32 = @floatFromInt(i % 2);
@@ -226,7 +209,6 @@ const Canvas = struct {
     }
 
     fn sextant(c: *Canvas, cp: u21) void {
-        // Those which are the left or the right half exist elsewhere.
         var bits = cp - 0x1FB00 + 1;
         if (bits >= 21) bits += 1;
         if (bits >= 42) bits += 1;

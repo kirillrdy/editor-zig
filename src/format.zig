@@ -1,4 +1,3 @@
-//! Formats source code: Zig with the standard library, Nix with nixfmt.
 const std = @import("std");
 const mem = std.mem;
 const Io = std.Io;
@@ -6,14 +5,11 @@ const Allocator = mem.Allocator;
 const Ast = std.zig.Ast;
 const Language = @import("syntax.zig").Language;
 
-/// Owned by the caller.
 pub const Result = union(enum) {
     text: []u8,
-    /// Why it could not be formatted, for the user.
     problem: []u8,
 };
 
-/// Null if there is no formatter for the file.
 pub fn run(gpa: Allocator, io: Io, path: []const u8, text: []const u8) Allocator.Error!?Result {
     if (mem.trim(u8, text, " \t\r\n").len == 0) return null;
     return switch (Language.of(path)) {
@@ -53,8 +49,6 @@ fn nixfmt(gpa: Allocator, io: Io, text: []const u8) !Result {
     });
     defer child.kill(io);
 
-    // It reads everything before it writes anything. If it quits early, its
-    // exit code tells.
     child.stdin.?.writeStreamingAll(io, text) catch {};
     child.stdin.?.close(io);
     child.stdin = null;
@@ -63,7 +57,6 @@ fn nixfmt(gpa: Allocator, io: Io, text: []const u8) !Result {
     var readers: Io.File.MultiReader = undefined;
     readers.init(gpa, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
     defer readers.deinit();
-    // The editor waits for this, so not forever.
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
     const deadline = timeout.toDeadline(io);
     while (readers.fill(64, deadline)) |_| {} else |err| switch (err) {
@@ -73,12 +66,10 @@ fn nixfmt(gpa: Allocator, io: Io, text: []const u8) !Result {
     try readers.checkAnyError();
     const term = try child.wait(io);
     if (!term.success()) return .{ .problem = try summary(gpa, readers.reader(1).buffered()) };
-    // Better no formatting than no text.
     if (readers.reader(0).buffered().len == 0) return error.NoOutput;
     return .{ .text = try readers.toOwnedSlice(0) };
 }
 
-/// The errors of nixfmt on one line, without the source code that it quotes.
 fn summary(gpa: Allocator, errors: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -93,8 +84,6 @@ fn summary(gpa: Allocator, errors: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// Where the character at `offset` in `old` went in `new`, its formatted
-/// version. Those differ in blanks, and a few commas and brackets.
 pub fn mapOffset(old: []const u8, new: []const u8, offset: usize) usize {
     var i = skipBlanks(old, 0);
     var j = skipBlanks(new, 0);
@@ -103,15 +92,14 @@ pub fn mapOffset(old: []const u8, new: []const u8, offset: usize) usize {
         const next_j = skipBlanks(new, j + 1);
         if (old[i] != new[j]) {
             if (next_j < new.len and new[next_j] == old[i]) {
-                j = next_j; // added
+                j = next_j;
                 continue;
             }
             if (next_i < old.len and old[next_i] == new[j]) {
-                i = next_i; // removed
+                i = next_i;
                 continue;
             }
         }
-        // Stay at the end of a line, instead of going to the next one.
         if (next_i > offset) {
             j = @min(j + 1, new.len);
             break;
@@ -160,7 +148,6 @@ test "zig" {
 
 test "nix" {
     try expectFormat("a.nix", "{a=1;}", "{ a = 1; }\n");
-    // More than fits in a pipe.
     const gpa = std.testing.allocator;
     var long: std.ArrayList(u8) = .empty;
     defer long.deinit(gpa);

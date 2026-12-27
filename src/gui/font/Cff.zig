@@ -1,5 +1,3 @@
-//! Outlines of OpenType fonts with a `CFF ` or `CFF2` table.
-
 const std = @import("std");
 const Rasterizer = @import("Rasterizer.zig");
 const Table = @import("Face.zig").Table;
@@ -12,7 +10,6 @@ glyphs: Index,
 global_subroutines: Index,
 font_dicts: Index,
 selector: Table,
-/// The top dictionary, which stands in for `font_dicts` when there are none.
 dict: Table,
 variations: Table,
 coordinates: Coordinates,
@@ -23,7 +20,6 @@ const max_regions = 64;
 
 const Index = struct {
     table: Table = .{},
-    /// Bytes in the count, which differs between versions.
     count_size: u8 = 2,
 
     fn count(i: Index) usize {
@@ -88,7 +84,6 @@ fn at(table: Table, dict: Table, op: u16) Table {
     return if (offset > 0) table.from(@intFromFloat(offset)) else .{};
 }
 
-/// The last two operands of an operator.
 fn lookUp(dict: Table, wanted: u16) ?[2]f64 {
     var operands: [2]f64 = @splat(0);
     var i: usize = 0;
@@ -125,7 +120,6 @@ fn lookUp(dict: Table, wanted: u16) ?[2]f64 {
     return null;
 }
 
-/// The encoding which dictionaries and glyphs share.
 fn number(t: Table, first: u8, i: *usize) f32 {
     const b: i32 = first;
     switch (first) {
@@ -191,7 +185,6 @@ const Run = struct {
 
     const Error = error{Malformed} || Allocator.Error;
 
-    /// Works out how much each set of variations counts at our coordinates.
     fn setVariation(r: *Run, which: u16) void {
         const store = r.font.variations;
         r.region_count = 0;

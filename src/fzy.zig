@@ -1,5 +1,3 @@
-//! The fzy fuzzy matching algorithm (https://github.com/jhawthorn/fzy), with
-//! the constants Telescope uses, so results rank the same as they do there.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const toLower = std.ascii.toLower;
@@ -13,11 +11,8 @@ const max_len = 1024;
 pub const min = -std.math.inf(f64);
 pub const max = std.math.inf(f64);
 
-/// Score tables, kept between calls to avoid reallocating.
 pub const Scratch = struct {
-    /// Best score with the last needle character matched exactly here.
     d: std.ArrayList(f64) = .empty,
-    /// Best score up to here.
     m: std.ArrayList(f64) = .empty,
 
     pub fn deinit(s: *Scratch, gpa: Allocator) void {
@@ -26,7 +21,6 @@ pub const Scratch = struct {
     }
 };
 
-/// Whether all of `needle` appears in `haystack` in order, ignoring case.
 pub fn hasMatch(needle: []const u8, haystack: []const u8) bool {
     var i: usize = 0;
     for (haystack) |c| {
@@ -36,8 +30,6 @@ pub fn hasMatch(needle: []const u8, haystack: []const u8) bool {
     return i == needle.len;
 }
 
-/// Higher is better. Only meaningful if `hasMatch`. If `positions` is given
-/// it has one slot per needle byte, and receives the matched offsets.
 pub fn score(
     gpa: Allocator,
     s: *Scratch,
@@ -120,7 +112,6 @@ test score {
     try std.testing.expect(!hasMatch("aa", "a"));
 
     var p: [3]usize = undefined;
-    // Start of a path component beats a match in the middle of one.
     const good = try score(gpa, &s, "main", "src/main.zig", null);
     const bad = try score(gpa, &s, "main", "src/domain.zig", null);
     try std.testing.expect(good > bad);

@@ -1,8 +1,3 @@
-//! Fuzzy finder, modelled on Telescope with its default settings. Finds files
-//! tracked by git (git_files), symbols in the text (lsp_document_symbols),
-//! errors in the text (diagnostics), places that a language server found
-//! (lsp_references and such), files that were opened (buffers), or lines that
-//! Grep.zig finds (grep_string, live_grep).
 const Picker = @This();
 
 const std = @import("std");
@@ -18,49 +13,36 @@ const symbols = @import("symbols.zig");
 const syntax = @import("syntax.zig");
 
 const max_preview = 256 * 1024;
-/// More, because the place to show can be anywhere in the file.
 const max_location_preview = 16 * 1024 * 1024;
 
 gpa: Allocator,
 io: Io,
 source: Source,
-/// Backing memory of `items`.
 listing: []u8,
-/// What the query is matched against: file names, "name Kind" for symbols,
-/// messages for problems, or labels made by the caller for locations.
 items: std.ArrayList([]const u8) = .empty,
 
 query: std.ArrayList(u8) = .empty,
-/// Best match first.
 matches: std.ArrayList(Match) = .empty,
 selected: usize = 0,
-/// Like Telescope, starts in insert mode, and escape leads to normal mode.
 insert: bool = true,
-/// The previous key was a 'g' in normal mode.
 pending_g: bool = false,
 scratch: fzy.Scratch = .{},
 
-/// First match in view, and sizes of the panes; managed by display.zig.
 scroll: usize = 0,
 height: usize = 1,
 preview_height: usize = 1,
 
 preview_text: std.ArrayList(u8) = .empty,
-/// The item that the preview was last set up for.
 preview_item: ?usize = null,
 preview_top: usize = 0,
 
 pub const Source = union(enum) {
-    /// Top of the git work tree; the items are relative to it.
     files: []u8,
     symbols: struct {
-        /// The editor's text, which cannot change while the picker is open.
         text: []const u8,
-        /// Position in `text` of each item.
         offsets: []usize,
     },
     problems: struct {
-        /// Like for symbols.
         text: []const u8,
         language: syntax.Language,
         list: []Problem,
@@ -85,75 +67,54 @@ pub const Source = union(enum) {
 pub const Problem = struct {
     offset: usize,
     severity: Diagnostics.Severity,
-    /// Counting from 0, in bytes.
     line: usize,
     column: usize,
 };
 
 pub const Location = struct {
-    /// Absolute.
     path: []const u8,
     line: usize,
-    /// In bytes from the start of the line.
     offset: usize,
 };
 
 pub const Locations = struct {
-    /// Owns all of this.
     arena: std.heap.ArenaAllocator,
     title: []const u8,
     list: []const Location,
-    /// The file in the editor, whose text may not be saved yet. The text
-    /// cannot change while the picker is open.
     current_path: []const u8,
     current_text: []const u8,
 };
 
 pub const Search = struct {
-    /// The query is what to search for, instead of a filter for the results.
     live: bool,
-    /// What to search for otherwise.
     word: []const u8,
     title: []const u8,
-    /// The working directory, which results are relative to.
     dir: []const u8,
-    /// Like in `Locations`.
     current_path: []const u8,
     current_text: []const u8,
-    /// Owns all of the above, except the text.
     strings: std.heap.ArenaAllocator,
 
-    /// Tells Grep.zig to search.
     wanted: bool = true,
-    /// The results are still those of the previous search. They stay until
-    /// there are new ones, so that the list does not flicker while typing.
     stale: bool = true,
-    /// Enter was pressed before there were results.
     accept_first: bool = false,
     list: std.ArrayList(Location) = .empty,
-    /// There were too many results.
     truncated: bool = false,
-    /// Owns `list` and the items of the picker.
     results: std.heap.ArenaAllocator,
 };
 
-/// A line that was found. The path is relative.
 pub const Result = struct { path: []const u8, line: usize, offset: usize, text: []const u8 };
 
-/// Longer ones, as in minified files, would only be slow.
 const max_result_text = 1000;
 
 pub const Match = struct { item: usize, score: f64 };
 
 pub const Action = enum { open, close, accept };
 
-/// Lists files with git. Fails with error.NotAGitDirectory outside a
-/// work tree.
 pub fn initFiles(gpa: Allocator, io: Io) !Picker {
     const top = try git(gpa, io, &.{ "git", "rev-parse", "--show-toplevel" }, null);
     defer gpa.free(top);
     const trimmed = mem.trimEnd(u8, top, "\n");
-    if (trimmed.len == 0) return error.NotAGitDirectory; // bare repository
+    if (trimmed.len == 0) return error.NotAGitDirectory;
     const root = try gpa.dupe(u8, trimmed);
     errdefer gpa.free(root);
     const listing = try git(gpa, io, &.{
@@ -163,9 +124,6 @@ pub fn initFiles(gpa: Allocator, io: Io) !Picker {
     return initListing(gpa, io, .{ .files = root }, listing);
 }
 
-/// Lists the declarations in `text`, which is Zig source and must stay
-/// unchanged while the picker exists. Fails with error.NoSymbols if there
-/// are none.
 pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
     const source = try mem.concatWithSentinel(gpa, u8, &.{text}, 0);
     defer gpa.free(source);
@@ -186,8 +144,6 @@ pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
     return initListing(gpa, io, .{ .symbols = .{ .text = text, .offsets = offsets } }, owned);
 }
 
-/// Lists errors and warnings in `text`, which must stay unchanged while the
-/// picker exists. `found` must be in order of position.
 pub fn initProblems(gpa: Allocator, io: Io, text: []const u8, language: syntax.Language, found: []const Diagnostics.Item) !Picker {
     const sorted = try gpa.dupe(Diagnostics.Item, found);
     defer gpa.free(sorted);
@@ -207,7 +163,6 @@ pub fn initProblems(gpa: Allocator, io: Io, text: []const u8, language: syntax.L
         };
         const start = listing.items.len;
         const message = mem.trim(u8, item.message, " \t\r\n");
-        // Empty items would be skipped.
         try listing.appendSlice(gpa, if (message.len > 0) message else "(no message)");
         mem.replaceScalar(u8, listing.items[start..], '\n', ' ');
         mem.replaceScalar(u8, listing.items[start..], 0, ' ');
@@ -222,15 +177,12 @@ fn moreSevere(_: void, a: Diagnostics.Item, b: Diagnostics.Item) bool {
     return @backingInt(a.severity) < @backingInt(b.severity);
 }
 
-/// `labels` has one item for each location. Takes over `locations` if it
-/// succeeds.
 pub fn initLocations(gpa: Allocator, io: Io, locations: Locations, labels: []const []const u8) !Picker {
     var listing: std.ArrayList(u8) = .empty;
     defer listing.deinit(gpa);
     for (labels) |label| {
         const start = listing.items.len;
         try listing.appendSlice(gpa, label);
-        // NUL separates the items.
         mem.replaceScalar(u8, listing.items[start..], 0, ' ');
         try listing.append(gpa, 0);
     }
@@ -239,7 +191,6 @@ pub fn initLocations(gpa: Allocator, io: Io, locations: Locations, labels: []con
     return initListing(gpa, io, .{ .locations = locations }, owned);
 }
 
-/// Takes over `search` if it succeeds. The results come later.
 pub fn initSearch(gpa: Allocator, io: Io, search: Search) !Picker {
     return initListing(gpa, io, .{ .grep = search }, &.{});
 }
@@ -257,7 +208,6 @@ pub fn clearResults(p: *Picker) void {
     _ = g.results.reset(.retain_capacity);
 }
 
-/// Shows up after `refresh`.
 pub fn addResult(p: *Picker, result: Result) !void {
     const g = &p.source.grep;
     const arena = g.results.allocator();
@@ -273,7 +223,6 @@ pub fn addResult(p: *Picker, result: Result) !void {
     try p.items.append(p.gpa, label);
 }
 
-/// Match new results, and keep the selection.
 pub fn refresh(p: *Picker) !void {
     const old = if (p.selected > 0) p.selectedItem() else null;
     const scroll = p.scroll;
@@ -286,8 +235,6 @@ pub fn refresh(p: *Picker) !void {
     };
 }
 
-/// `listing` holds the items, each ending in NUL. On success the picker owns
-/// `source` and `listing`.
 fn initListing(gpa: Allocator, io: Io, source: Source, listing: []u8) !Picker {
     var p: Picker = .{ .gpa = gpa, .io = io, .source = source, .listing = listing };
     errdefer {
@@ -322,7 +269,6 @@ pub fn deinit(p: *Picker) void {
     p.preview_text.deinit(gpa);
 }
 
-/// Index of the selected item.
 pub fn selectedItem(p: *const Picker) ?usize {
     if (p.matches.items.len == 0) return null;
     return p.matches.items[p.selected].item;
@@ -330,8 +276,6 @@ pub fn selectedItem(p: *const Picker) ?usize {
 
 const Query = struct { kind: []const u8 = "", pattern: []const u8 };
 
-/// ":function: abc" limits "abc" to functions when finding symbols, and
-/// ":error: abc" to errors when finding problems.
 fn splitQuery(p: *const Picker) Query {
     const query = p.query.items;
     if (p.source == .grep and p.source.grep.live) return .{ .pattern = "" };
@@ -342,12 +286,10 @@ fn splitQuery(p: *const Picker) Query {
     return .{ .pattern = query };
 }
 
-/// Splits the item of a symbol into its name and kind.
 pub fn splitSymbol(item: []const u8) struct { []const u8, []const u8 } {
     return mem.cutScalarLast(u8, item, ' ').?;
 }
 
-/// What the kind in the query is compared with.
 fn itemKind(p: *const Picker, index: usize) []const u8 {
     return switch (p.source) {
         .symbols => splitSymbol(p.items.items[index])[1],
@@ -356,7 +298,6 @@ fn itemKind(p: *const Picker, index: usize) []const u8 {
     };
 }
 
-/// Match and rank all items against the query.
 fn update(p: *Picker) !void {
     p.matches.clearRetainingCapacity();
     p.selected = 0;
@@ -369,7 +310,6 @@ fn update(p: *Picker) !void {
         const score = try fzy.score(p.gpa, &p.scratch, query.pattern, item, null);
         try p.matches.append(p.gpa, .{ .item = i, .score = score });
     }
-    // Without a pattern everything scores the same, and the order is kept.
     if (query.pattern.len > 0) mem.sort(Match, p.matches.items, p.*, better);
 }
 
@@ -378,8 +318,6 @@ fn better(p: Picker, a: Match, b: Match) bool {
     return p.items.items[a.item].len < p.items.items[b.item].len;
 }
 
-/// The list is drawn with the best match at the bottom, so up means worse.
-/// Wraps around at both ends.
 fn move(p: *Picker, up: bool) void {
     const len = p.matches.items.len;
     if (len == 0) return;
@@ -392,7 +330,6 @@ pub fn feed(p: *Picker, k: Key) !Action {
     p.pending_g = false;
     switch (k) {
         input.enter => if (p.source == .grep and p.source.grep.stale) {
-            // What is selected now is not what was asked for.
             p.source.grep.accept_first = true;
         } else return if (p.matches.items.len > 0) .accept else .open,
         ctrl('c') => return .close,
@@ -448,9 +385,7 @@ fn insertKey(p: *Picker, k: Key) !void {
     try p.update();
 }
 
-/// Offsets in `item` that the query matched, for highlighting.
 pub fn positions(p: *Picker, item: []const u8, buf: []usize) ![]const usize {
-    // A live search can be a regex, but like Telescope we do not care.
     const is_live = p.source == .grep and p.source.grep.live;
     const pattern = if (is_live) p.query.items else p.splitQuery().pattern;
     if (pattern.len > buf.len or !fzy.hasMatch(pattern, item)) return &.{};
@@ -461,12 +396,10 @@ pub fn positions(p: *Picker, item: []const u8, buf: []usize) ![]const usize {
 
 pub const Preview = struct {
     text: []const u8,
-    /// Line of `text` to point out.
     line: ?usize = null,
     language: syntax.Language,
 };
 
-/// The start of the selected file, or the text around the selected symbol.
 pub fn preview(p: *Picker) !Preview {
     const item = p.selectedItem();
     const changed = item != p.preview_item;
@@ -515,7 +448,6 @@ fn previewLocation(
     if (changed) p.preview_top = location.line -| p.preview_height / 2;
 }
 
-/// Load `preview_text`, with a message instead if that fails.
 fn loadFile(p: *Picker, dir: []const u8, file: []const u8, limit: usize) !void {
     p.readFile(dir, file, limit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -530,7 +462,6 @@ fn readFile(p: *Picker, dir: []const u8, file: []const u8, limit: usize) !void {
     const path = try std.fs.path.resolve(p.gpa, &.{ dir, file });
     defer p.gpa.free(path);
     const cwd = Io.Dir.cwd();
-    // Check first: opening a pipe would block, and submodules are directories.
     const stat = try cwd.statFile(p.io, path, .{});
     if (stat.kind != .file) return error.NotARegularFile;
     const f = try cwd.openFile(p.io, path, .{});
@@ -541,7 +472,6 @@ fn readFile(p: *Picker, dir: []const u8, file: []const u8, limit: usize) !void {
     if (mem.findScalar(u8, p.preview_text.items, 0) != null) return error.BinaryFile;
 }
 
-/// A picker over fixed names, for tests.
 pub fn initTest(names: []const u8) !Picker {
     const gpa = std.testing.allocator;
     const root = try gpa.dupe(u8, "/nonexistent");
@@ -575,7 +505,7 @@ test "locations" {
     try std.testing.expectEqual(1, (try p.preview()).line);
     _ = try p.feed(input.up);
     try std.testing.expect(mem.startsWith(u8, (try p.preview()).text, "Cannot preview"));
-    for (":x") |k| _ = try p.feed(k); // not a filter for kinds
+    for (":x") |k| _ = try p.feed(k);
     try expectSelected("b:8:3:   x", &p);
 }
 
@@ -588,7 +518,6 @@ test "problems" {
         .{ .start = 14, .end = 14, .severity = .@"error", .message = "end" },
     });
     defer p.deinit();
-    // The most severe come first, then in order of position.
     try std.testing.expectEqual(4, p.matches.items.len);
     try expectSelected("bad thing ", &p);
     try std.testing.expectEqual(1, p.source.problems.list[0].line);
@@ -620,7 +549,7 @@ test "filter, move and accept" {
     var p = try initTest("README.md\x00src/domain.zig\x00src/main.zig\x00a/main.zig\x00");
     defer p.deinit();
     try expectSelected("README.md", &p);
-    _ = try p.feed(input.down); // wraps to the worst match
+    _ = try p.feed(input.down);
     try expectSelected("a/main.zig", &p);
 
     for ("main") |k| _ = try p.feed(k);

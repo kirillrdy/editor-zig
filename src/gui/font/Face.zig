@@ -1,5 +1,3 @@
-//! Reads TrueType and OpenType fonts.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Cff = @import("Cff.zig");
@@ -10,7 +8,6 @@ const Face = @This();
 glyf: Table,
 loca: Table,
 cff: ?Cff,
-/// Locations and data of coloured bitmaps.
 cblc: Table,
 cbdt: Table,
 hmtx: Table,
@@ -26,7 +23,6 @@ x_height: f32,
 underline_position: f32,
 underline_thickness: f32,
 
-/// Bytes which read as 0 past their end, so that damaged fonts do no harm.
 pub const Table = struct {
     bytes: []const u8 = "",
 
@@ -60,7 +56,6 @@ pub const Table = struct {
     }
 };
 
-/// The tables of one font in a file, which may be a collection.
 pub const Directory = struct {
     file: Table,
     records: Table,
@@ -121,7 +116,6 @@ pub fn init(file: []const u8, member: usize, weight: f32) error{UnsupportedFont}
     return f;
 }
 
-/// Where a weight lies on the axes of a variable font.
 fn coordinates(d: Directory, weight: f32) Cff.Coordinates {
     var out: Cff.Coordinates = @splat(0);
     const fvar = d.find("fvar") orelse return out;
@@ -130,7 +124,7 @@ fn coordinates(d: Directory, weight: f32) Cff.Coordinates {
         const axis = fvar.from(@as(usize, fvar.u16At(4)) + i * fvar.u16At(10));
         const pairs = mapping.u16At(0);
         defer mapping = mapping.from(2 + @as(usize, pairs) * 4);
-        if (axis.u32At(0) != 0x77676874) continue; // wght
+        if (axis.u32At(0) != 0x77676874) continue;
         const least = axis.fixedAt(4);
         const default = axis.fixedAt(8);
         const most = axis.fixedAt(12);
@@ -170,7 +164,6 @@ fn chooseCmap(cmap: Table) ?Table {
     return best;
 }
 
-/// 0 when the font lacks the character.
 pub fn glyphIndex(f: *const Face, cp: u21) u16 {
     const t = f.cmap;
     if (t.u16At(0) == 12) {
@@ -246,7 +239,6 @@ pub fn draw(f: *const Face, out: *Rasterizer, glyph: u16) Allocator.Error!void {
     try f.addGlyph(out, glyph, .{}, &budget);
 }
 
-/// Of a glyph which is a part of another.
 const Placement = struct {
     a: f32 = 1,
     b: f32 = 0,
@@ -304,7 +296,6 @@ fn addGlyph(f: *const Face, out: *Rasterizer, glyph: u16, placement: Placement, 
             inner.y = @floatFromInt(@as(i8, @bitCast(t.u8At(at + 1))));
             at += 2;
         }
-        // Otherwise these are points to align, which hardly any font uses.
         if (flags & 0x2 == 0) inner = .{};
         if (flags & 0x8 != 0) {
             inner.a = t.f2dot14At(at);
@@ -380,7 +371,6 @@ fn readDeltas(arena: Allocator, t: Table, at: *usize, flags: []const u8, short: 
     return values;
 }
 
-/// Between two control points there is an implied point on the curve.
 fn addContour(out: *Rasterizer, points: []const OutlinePoint) Allocator.Error!void {
     const half: Rasterizer.Point = @splat(0.5);
     const last = points[points.len - 1];

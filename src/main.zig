@@ -1,4 +1,3 @@
-//! Terminal setup and the main loop.
 const std = @import("std");
 const posix = std.posix;
 const Io = std.Io;
@@ -13,7 +12,6 @@ const input = @import("input.zig");
 const stdin = posix.STDIN_FILENO;
 const stdout = posix.STDOUT_FILENO;
 
-/// Set while the terminal is in raw mode, so a panic can restore it.
 var saved_termios: ?posix.termios = null;
 
 pub const panic = std.debug.FullPanic(panicHandler);
@@ -77,7 +75,6 @@ pub fn main(init: std.process.Init) !u8 {
     var len: usize = 0;
 
     while (true) {
-        // Handle every complete key before redrawing, so pastes stay fast.
         var used: usize = 0;
         while (!ed.quit) {
             const parsed = input.parse(buf[used..len]) orelse break;
@@ -91,8 +88,6 @@ pub fn main(init: std.process.Init) !u8 {
         len -= used;
 
         if (len > 0) {
-            // An unfinished sequence: if nothing follows soon, it was the
-            // escape key itself (or a stray byte).
             if (!(try wait(30, null, null)).input) {
                 if (buf[0] == 0x1b) try ed.feed(input.esc);
                 len -= 1;
@@ -105,7 +100,6 @@ pub fn main(init: std.process.Init) !u8 {
                 frame.clearRetainingCapacity();
                 try display.render(&ed, &frame, gpa, size.row, size.col);
                 try Io.File.stdout().writeStreamingAll(io, frame.items);
-                // A window resize interrupts the wait; loop around to redraw.
                 const ready = try wait(-1, &lsp, &grep);
                 if (ready.server) try lsp.receive(&ed);
                 if (ready.search) try grep.receive(&ed);
@@ -114,26 +108,22 @@ pub fn main(init: std.process.Init) !u8 {
         }
 
         const n = try posix.read(stdin, buf[len..]);
-        if (n == 0) return 1; // terminal went away
+        if (n == 0) return 1;
         len += n;
     }
 }
 
 const Ready = struct { input: bool = false, server: bool = false, search: bool = false };
 
-/// Wait for keys, the language server, and a search if one runs. None is
-/// ready on timeout, or when interrupted by a signal.
 fn wait(timeout_ms: i32, lsp: ?*const Lsp, grep: ?*const Grep) !Ready {
     var fds: [4]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = .{ .fd = stdin, .events = posix.POLL.IN, .revents = 0 };
     if (lsp) |l| fds[1..3].* = l.pollFds();
     if (grep) |g| fds[3] = g.pollFd();
-    // Not posix.poll, because that hides the interruption by SIGWINCH.
     const rc = posix.system.poll(&fds, fds.len, timeout_ms);
     return switch (posix.errno(rc)) {
         .SUCCESS => .{
             .input = fds[0].revents != 0,
-            // Room for more output needs no action: update() writes it.
             .server = fds[1].revents != 0,
             .search = fds[3].revents != 0,
         },
@@ -152,7 +142,7 @@ fn windowSize() struct { row: usize, col: usize } {
 fn onResize(_: posix.SIG) callconv(.c) void {}
 
 fn enterRawMode() !void {
-    _ = try posix.tcgetattr(stdout); // fail early if output is redirected
+    _ = try posix.tcgetattr(stdout);
     const original = try posix.tcgetattr(stdin);
     var raw = original;
     raw.iflag.BRKINT = false;
@@ -177,7 +167,7 @@ fn enterRawMode() !void {
 
     try posix.tcsetattr(stdin, .FLUSH, raw);
     saved_termios = original;
-    writeRaw("\x1b[?1049h\x1b[?2004h"); // alternate screen, bracketed paste
+    writeRaw("\x1b[?1049h\x1b[?2004h");
 }
 
 fn restoreTerminal() void {

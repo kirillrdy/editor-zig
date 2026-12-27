@@ -1,4 +1,3 @@
-//! The editor in a window of its own, instead of a terminal. Linux only.
 const Gui = @This();
 
 const std = @import("std");
@@ -31,11 +30,8 @@ title: std.ArrayList(u8) = .empty,
 font_size: f32 = config.font_size,
 
 cursor: Cursor = .{},
-/// When the last frame was drawn, while the cursor moves.
 last_frame: ?u64 = null,
-/// The size changed, so the cursor should not move from where it was.
 resized: bool = true,
-/// The text may look different than what the window shows.
 dirty: bool = true,
 focused: bool = false,
 
@@ -45,11 +41,8 @@ layout: u32 = 0,
 repeat: ?struct { code: u32, at: u64 } = null,
 scroll_rest: f32 = 0,
 
-/// Text on its way from another program.
 pasting: ?struct { fd: posix.fd_t, text: std.ArrayList(u8) = .empty } = null,
-/// Text on its way to other programs.
 sending: std.ArrayList(Transfer) = .empty,
-/// How often the editor had copied something when the clipboard was set.
 copied: usize = 0,
 
 const Transfer = struct { fd: posix.fd_t, text: []const u8, sent: usize = 0 };
@@ -105,7 +98,6 @@ fn now() u64 {
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
 
-/// `scale` is in 120ths.
 fn pixelsFromPoints(points: f32, scale: u32) f32 {
     return points * 96 / 72 * @as(f32, @floatFromInt(scale)) / 120;
 }
@@ -122,7 +114,6 @@ fn resize(gui: *Gui) !void {
     gui.dirty = true;
 }
 
-/// Wait for something to happen, and deal with it.
 fn turn(gui: *Gui) !void {
     try gui.lsp.update(gui.ed);
     try gui.grep.update(gui.ed);
@@ -163,7 +154,6 @@ fn turn(gui: *Gui) !void {
     };
 }
 
-/// In milliseconds. The compositor says when to draw the next frame.
 fn timeout(gui: *const Gui) i32 {
     const r = gui.repeat orelse return -1;
     return @intCast(std.math.divCeil(u64, r.at -| now(), ns_per_ms) catch unreachable);
@@ -189,7 +179,6 @@ fn draw(gui: *Gui) !void {
     gui.resized = false;
     if (gui.cursor.animating) {
         const time = now();
-        // Not longer than this after a pause, or the first frame would skip most of it.
         const elapsed = if (gui.last_frame) |last| @min(time - last, 50 * ns_per_ms) else std.time.ns_per_s / 60;
         gui.cursor.update(@as(f32, @floatFromInt(elapsed)) / std.time.ns_per_s);
         gui.last_frame = if (gui.cursor.animating) time else null;
@@ -295,7 +284,6 @@ fn key(gui: *Gui, code: u32) !void {
     if (toKey(symbol, latin, m)) |k| try gui.feed(k);
 }
 
-/// What a terminal would make of a key.
 fn toKey(symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) ?input.Key {
     if (m.alt or m.super) return null;
     return switch (symbol) {
@@ -341,9 +329,6 @@ fn scroll(gui: *Gui, clicks: f32, pixels: f32) !void {
     for (0..@abs(lines)) |_| try gui.feed(if (lines < 0) input.up else input.down);
 }
 
-// Copying and pasting
-
-/// Whatever the editor copies is also for other programs.
 fn shareCopied(gui: *Gui) !void {
     const ed = gui.ed;
     if (gui.copied == ed.copy_count) return;
@@ -416,7 +401,6 @@ test toKey {
     try expectEqual('a', toKey(@fromBackingInt('a'), 'a', .{}));
     try expectEqual(input.ctrl('r'), toKey(@fromBackingInt('r'), 'r', .{ .control = true }));
     try expectEqual(input.esc, toKey(@fromBackingInt('['), '[', .{ .control = true }));
-    // On a Cyrillic layout.
     try expectEqual('к', toKey(@fromBackingInt('к'), 'r', .{}));
     try expectEqual(input.ctrl('r'), toKey(@fromBackingInt('к'), 'r', .{ .control = true }));
     try expectEqual(null, toKey(@fromBackingInt('a'), 'a', .{ .alt = true }));

@@ -1,12 +1,9 @@
-//! Errors and warnings from the language server for the current file.
 const Diagnostics = @This();
 
 const std = @import("std");
 const mem = std.mem;
 
-/// Owns the items and their messages.
 arena: std.heap.ArenaAllocator,
-/// In order of position.
 items: []Item,
 
 pub const Severity = enum {
@@ -24,19 +21,17 @@ pub const Severity = enum {
         };
     }
 
-    /// Escape sequence for the kanagawa color.
     pub fn code(severity: Severity) []const u8 {
         return switch (severity) {
-            .@"error" => "\x1b[0;38;2;232;36;36m", // samuraiRed
-            .warning => "\x1b[0;38;2;255;158;59m", // roninYellow
-            .information => "\x1b[0;38;2;101;133;148m", // dragonBlue
-            .hint => "\x1b[0;38;2;106;149;137m", // waveAqua1
+            .@"error" => "\x1b[0;38;2;232;36;36m",
+            .warning => "\x1b[0;38;2;255;158;59m",
+            .information => "\x1b[0;38;2;101;133;148m",
+            .hint => "\x1b[0;38;2;106;149;137m",
         };
     }
 };
 
 pub const Item = struct {
-    /// Offsets in the text.
     start: usize,
     end: usize,
     severity: Severity,
@@ -52,8 +47,6 @@ pub const Item = struct {
     }
 };
 
-/// Takes over `arena`, which `items` must come from. Drops duplicates: zls
-/// finds some errors both by itself and by building.
 pub fn init(arena: std.heap.ArenaAllocator, items: []Item) Diagnostics {
     mem.sort(Item, items, {}, Item.before);
     var len: usize = 0;
@@ -69,7 +62,6 @@ pub fn deinit(d: *Diagnostics) void {
     d.arena.deinit();
 }
 
-/// Keep everything in place when `old` bytes at `pos` become `new` bytes.
 pub fn shift(d: *Diagnostics, pos: usize, old: usize, new: usize) void {
     for (d.items) |*item| {
         if (item.start >= pos + old) {
@@ -83,7 +75,6 @@ pub fn shift(d: *Diagnostics, pos: usize, old: usize, new: usize) void {
     }
 }
 
-/// The items that start in start..end, end included: the ones of one line.
 pub fn inLine(d: *const Diagnostics, start: usize, end: usize) []const Item {
     var from: usize = 0;
     while (from < d.items.len and d.items[from].start < start) from += 1;
@@ -118,13 +109,13 @@ test Diagnostics {
     try expectEqual(0, d.inLine(5, 9).len);
     try std.testing.expectEqualStrings("c", worst(d.inLine(5, 12)).?.message);
 
-    d.shift(5, 0, 3); // insert before
+    d.shift(5, 0, 3);
     try expectEqual(13, d.items[1].start);
     try expectEqual(17, d.items[1].end);
-    d.shift(14, 1, 0); // delete inside
+    d.shift(14, 1, 0);
     try expectEqual(13, d.items[1].start);
     try expectEqual(16, d.items[1].end);
-    d.shift(0, 100, 0); // delete everything
+    d.shift(0, 100, 0);
     for (d.items) |item| {
         try expectEqual(0, item.start);
         try expectEqual(0, item.end);

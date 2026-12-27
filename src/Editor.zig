@@ -87,6 +87,8 @@ alternate: ?usize = null,
 prompt: u8 = ':',
 cmd: std.ArrayList(u8) = .empty,
 search: std.ArrayList(u8) = .empty,
+/// Whether `search` only matches whole words (set by `*`).
+search_word: bool = false,
 
 /// Set exactly while the mode is `.picker`.
 picker: ?Picker = null,
@@ -917,6 +919,18 @@ fn motion(ed: *Editor, k: Key, n: usize, given: bool) !?Motion {
             for (0..n) |_| pos = try ed.find(pos, k == 'n') orelse return .{ .pos = null };
             return .{ .pos = pos };
         },
+        '*' => {
+            const word = ed.wordAtCursor() orelse {
+                try ed.say("No word under the cursor", .{});
+                return .{ .pos = null };
+            };
+            ed.search.clearRetainingCapacity();
+            try ed.search.appendSlice(ed.gpa, word);
+            ed.search_word = isWordChar(word[0]);
+            pos = @intFromPtr(word.ptr) - @intFromPtr(text.ptr);
+            for (0..n) |_| pos = try ed.find(pos, true) orelse return .{ .pos = null };
+            return .{ .pos = pos };
+        },
         else => return null,
     }
 }
@@ -954,12 +968,36 @@ fn find(ed: *Editor, pos: usize, forward: bool) !?usize {
         return null;
     }
     const found = if (forward)
-        mem.findPos(u8, text, @min(pos + 1, text.len), pattern) orelse mem.find(u8, text, pattern)
+        findForward(text, pattern, @min(pos + 1, text.len), ed.search_word) orelse
+            findForward(text, pattern, 0, ed.search_word)
     else
-        mem.findLast(u8, text[0..@min(text.len, pos + pattern.len - 1)], pattern) orelse
-            mem.findLast(u8, text, pattern);
+        findBackward(text, pattern, @min(text.len, pos + pattern.len - 1), ed.search_word) orelse
+            findBackward(text, pattern, text.len, ed.search_word);
     if (found == null) try ed.say("Not found: {s}", .{pattern});
     return found;
+}
+
+fn findForward(text: []const u8, pattern: []const u8, from: usize, whole_word: bool) ?usize {
+    var i = from;
+    while (mem.findPos(u8, text, i, pattern)) |found| {
+        if (!whole_word or isWholeWord(text, found, pattern.len)) return found;
+        i = found + 1;
+    }
+    return null;
+}
+
+fn findBackward(text: []const u8, pattern: []const u8, end: usize, whole_word: bool) ?usize {
+    var limit = end;
+    while (mem.findLast(u8, text[0..limit], pattern)) |found| {
+        if (!whole_word or isWholeWord(text, found, pattern.len)) return found;
+        limit = found + pattern.len - 1;
+    }
+    return null;
+}
+
+fn isWholeWord(text: []const u8, pos: usize, len: usize) bool {
+    return (pos == 0 or !isWordChar(text[pos - 1])) and
+        (pos + len == text.len or !isWordChar(text[pos + len]));
 }
 
 // ---------------------------------------------------------------- operators
@@ -1231,7 +1269,7 @@ fn normalKey(ed: *Editor, k: Key) !void {
             ed.prefix = k;
             return;
         },
-        'G', 'n', 'N' => if (ed.op == 0) try ed.pushJump(),
+        'G', 'n', 'N', '*' => if (ed.op == 0) try ed.pushJump(),
         // Space is the leader key, except after an operator.
         ' ' => if (ed.op == 0) {
             ed.prefix = k;
@@ -1672,7 +1710,10 @@ fn commandKey(ed: *Editor, k: Key) !void {
         input.enter, '\n' => {
             ed.mode = .normal;
             if (ed.prompt == ':') return ed.execute(mem.trim(u8, ed.cmd.items, " "));
-            if (ed.cmd.items.len > 0) mem.swap(std.ArrayList(u8), &ed.cmd, &ed.search);
+            if (ed.cmd.items.len > 0) {
+                mem.swap(std.ArrayList(u8), &ed.cmd, &ed.search);
+                ed.search_word = false;
+            }
             if (try ed.find(ed.cursor, true)) |pos| {
                 try ed.pushJump();
                 ed.cursor = pos;
@@ -1957,6 +1998,23 @@ test "search" {
     try expectKeys("a foo b foo", "/foo\rN", "a foo b |foo");
     try expectKeys("a foo b foo", "/nope\r", "|a foo b foo");
     try expectKeys("a\nb\nc", ":3\r", "a\nb\n|c");
+
+    try expectKeys("foo bar foo", "*", "foo bar |foo");
+    try expectKeys("foo bar foo", "**", "|foo bar foo");
+    try expectKeys("foo bar foo", "l*", "foo bar |foo");
+    try expectKeys("  foo bar foo", "*", "  foo bar |foo");
+    try expectKeys("  foo bar", "*", "  |foo bar");
+    try expectKeys("foo foobar afoo foo", "*", "foo foobar afoo |foo");
+    try expectKeys("foo foobar afoo foo", "*n", "|foo foobar afoo foo");
+    try expectKeys("foo foobar afoo foo", "*nN", "foo foobar afoo |foo");
+    try expectKeys("foo foobar foo", "*/\r", "|foo foobar foo");
+    try expectKeys("foo foobar foo", "*/foo\rn", "foo |foobar foo");
+    try expectKeys("foo bar foo baz foo", "2*", "foo bar foo baz |foo");
+    try expectKeys("foo bar foo", "d*", "|foo");
+    try expectKeys("+- \n+-", "*", "+- \n|+-");
+    try expectKeys("\nfoo", "/foo\rgg*n", "\n|foo");
+    try expectKeys("café cafébar café", "*", "café cafébar |café");
+    try expectKeys("foo bar foo", "l*\x0f", "f|oo bar foo");
 }
 
 test "space without a mapping moves right" {
@@ -2027,7 +2085,7 @@ test "modified tracks undo" {
 test "random keys keep the cursor valid and undo restores the text" {
     const gpa = std.testing.allocator;
     const original = "foo bar.baz\n\n  é日本 x\n\tlast (line)";
-    const keys = "hjklwbeWBE0^$Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(){}[]";
+    const keys = "hjklwbeWBE0^$Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN*/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(){}[]";
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
     var codepoints: [keys.len + 2]Key = undefined;

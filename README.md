@@ -18,7 +18,7 @@ speed are in `src/gui/config.zig`.
 | Operators | `d c y` + motion, `dd cc yy`, `D C Y S` |
 | Edit | `x X s r J`, `p P`, `u`, `Ctrl-R`, `.` |
 | Insert | `i a I A o O`, `Esc` to leave |
-| Search | `/text`, `n`, `N` (plain text, not regex) |
+| Search | `/text`, `*`, `n`, `N` (plain text, not regex) |
 | Find | `Space f` files in git, `Space b` opened files, `Space s` symbols (Zig only), `Space d` errors and warnings |
 | Search files | `L` as you type (regex), `Ctrl-G` the word at the cursor |
 | Completion | Opens by itself; `Up`/`Down` choose, `Tab` or `Enter` accepts, `Ctrl-E` closes, `Ctrl-N` opens |

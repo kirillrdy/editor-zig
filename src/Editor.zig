@@ -25,6 +25,7 @@ goal_col: usize = 0,
 keep_goal: bool = false,
 
 path: ?[]u8 = null,
+disk_stamp: ?FileStamp = null,
 final_newline: bool = true,
 loaded_empty: bool = true,
 
@@ -89,6 +90,29 @@ replaying: bool = false,
 pub const Lookup = enum { definition, references, implementation };
 
 pub const Mode = enum { normal, insert, command, picker };
+
+const FileStamp = struct {
+    inode: Io.File.INode,
+    size: u64,
+    mtime: i96,
+
+    fn fromStat(stat: Io.File.Stat) FileStamp {
+        return .{
+            .inode = stat.inode,
+            .size = stat.size,
+            .mtime = stat.mtime.nanoseconds,
+        };
+    }
+
+    fn eql(a: FileStamp, b: FileStamp) bool {
+        return a.inode == b.inode and a.size == b.size and a.mtime == b.mtime;
+    }
+};
+
+const Loaded = struct {
+    bytes: []u8,
+    stamp: FileStamp,
+};
 
 const Jump = struct {
     path: ?[]u8,
@@ -156,15 +180,16 @@ pub fn say(ed: *Editor, comptime fmt: []const u8, args: anytype) !void {
 
 pub fn open(ed: *Editor, path: []const u8) !void {
     const gpa = ed.gpa;
-    const bytes = try ed.load(path);
-    errdefer if (bytes) |b| gpa.free(b);
+    const loaded = try ed.load(path);
+    errdefer if (loaded) |l| gpa.free(l.bytes);
     if (try ed.rememberBuffer()) |i| ed.alternate = i;
     const new_path = try gpa.dupe(u8, path);
 
     if (ed.path) |old| gpa.free(old);
     ed.path = new_path;
+    ed.disk_stamp = if (loaded) |l| l.stamp else null;
     ed.text.deinit(gpa);
-    ed.text = if (bytes) |b| .fromOwnedSlice(b) else .empty;
+    ed.text = if (loaded) |l| .fromOwnedSlice(l.bytes) else .empty;
     const len = ed.text.items.len;
     ed.edit_count += 1;
     ed.closeCompletion();
@@ -182,18 +207,86 @@ pub fn open(ed: *Editor, path: []const u8) !void {
     ed.top = 0;
     ed.left = 0;
 
-    if (bytes == null) return ed.say("\"{s}\" [New]", .{path});
+    if (loaded == null) return ed.say("\"{s}\" [New]", .{path});
     try ed.say("\"{s}\" {d} lines", .{ path, ed.lineCount() });
 }
 
-fn load(ed: *Editor, path: []const u8) !?[]u8 {
+fn load(ed: *Editor, path: []const u8) !?Loaded {
     const cwd = Io.Dir.cwd();
     const stat = cwd.statFile(ed.io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
     if (stat.kind != .file) return error.NotARegularFile;
-    return try cwd.readFileAlloc(ed.io, path, ed.gpa, .unlimited);
+    const bytes = try cwd.readFileAlloc(ed.io, path, ed.gpa, .unlimited);
+    return .{ .bytes = bytes, .stamp = .fromStat(stat) };
+}
+
+fn statCurrent(ed: *const Editor) ?FileStamp {
+    const path = ed.path orelse return null;
+    const stat = Io.Dir.cwd().statFile(ed.io, path, .{}) catch return null;
+    if (stat.kind != .file) return null;
+    return .fromStat(stat);
+}
+
+pub fn reloadIfChanged(ed: *Editor, check_content: bool) !bool {
+    const path = ed.path orelse return false;
+    if (ed.picker != null or ed.pasting) return false;
+    const stamp = ed.statCurrent() orelse return false;
+    if (!check_content or ed.modified()) if (ed.disk_stamp) |old| if (old.eql(stamp)) return false;
+
+    const loaded = (ed.load(path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    }) orelse return false;
+    defer ed.gpa.free(loaded.bytes);
+    ed.disk_stamp = loaded.stamp;
+
+    const raw = loaded.bytes;
+    const new_loaded_empty = raw.len == 0;
+    const new_final_newline = raw.len == 0 or raw[raw.len - 1] == '\n';
+    const new = if (raw.len > 0 and new_final_newline) raw[0 .. raw.len - 1] else raw;
+
+    const old = ed.text.items;
+    if (mem.eql(u8, old, new) and
+        ed.final_newline == new_final_newline and
+        ed.loaded_empty == new_loaded_empty) return false;
+
+    if (ed.modified()) {
+        try ed.say("\"{s}\" changed on disk (unsaved changes kept)", .{path});
+        return true;
+    }
+
+    const line_start = ed.lineStart(ed.cursor);
+    const line = mem.countScalar(u8, old[0..line_start], '\n');
+    const offset = ed.cursor - line_start;
+
+    ed.closeCompletion();
+    ed.only_indent = false;
+    ed.loaded_empty = new_loaded_empty;
+    ed.final_newline = new_final_newline;
+
+    if (mem.findDiff(u8, old, new)) |start| {
+        var same: usize = 0;
+        while (same < @min(old.len, new.len) - start and
+            old[old.len - 1 - same] == new[new.len - 1 - same]) same += 1;
+        ed.group_open = false;
+        ed.repeatable = false;
+        try ed.replace(start, old.len - same - start, new[start .. new.len - same]);
+        ed.group_open = false;
+    } else {
+        ed.edit_count += 1;
+    }
+    ed.saved_id = ed.stateId();
+    ed.save_count += 1;
+
+    ed.cursor = ed.jumpOffset(.{ .path = null, .line = line, .offset = offset });
+    ed.goal_col = ed.column(ed.cursor);
+    const lines = ed.lineCount();
+    if (ed.top >= lines) ed.top = lines -| 1;
+
+    try ed.say("\"{s}\" reloaded", .{path});
+    return true;
 }
 
 fn pickFile(ed: *Editor) !void {
@@ -534,6 +627,7 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
     if (mem.eql(u8, path, ed.path.?)) {
         ed.saved_id = ed.stateId();
         ed.save_count += 1;
+        ed.disk_stamp = ed.statCurrent();
     }
     return true;
 }
@@ -2089,4 +2183,62 @@ fn expectFile(dir: Io.Dir, name: []const u8, expected: []const u8) !void {
     const actual = try dir.readFileAlloc(std.testing.io, name, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(actual);
     try std.testing.expectEqualStrings(expected, actual);
+}
+
+test "reload when file changes on disk" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const path = try std.fs.path.join(gpa, &.{ dir, "f.txt" });
+    defer gpa.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\ntwo\nthree\n" });
+
+    var ed: Editor = .init(gpa, io);
+    defer ed.deinit();
+    try ed.open(path);
+    for ("jll") |k| try ed.feed(k);
+    try std.testing.expect(!try ed.reloadIfChanged(false));
+
+    const edits_before = ed.edit_count;
+    const saves_before = ed.save_count;
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\nTWO\nthree\n" });
+    try std.testing.expect(try ed.reloadIfChanged(true));
+    try std.testing.expectEqualStrings("one\nTWO\nthree", ed.text.items);
+    try std.testing.expect(!ed.modified());
+    try std.testing.expectEqual(edits_before + 1, ed.edit_count);
+    try std.testing.expectEqual(saves_before + 1, ed.save_count);
+    try std.testing.expectEqual('O', ed.text.items[ed.cursor]);
+    try std.testing.expect(mem.endsWith(u8, ed.message.items, "reloaded"));
+
+    try ed.feed('u');
+    try std.testing.expectEqualStrings("one\ntwo\nthree", ed.text.items);
+    try std.testing.expect(ed.modified());
+    try ed.feed(ctrl('r'));
+    try std.testing.expectEqualStrings("one\nTWO\nthree", ed.text.items);
+    try std.testing.expect(!ed.modified());
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "one\nTWO\nthree\n" });
+    try std.testing.expect(!try ed.reloadIfChanged(true));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "short\n" });
+    ed.top = 10;
+    try std.testing.expect(try ed.reloadIfChanged(true));
+    try std.testing.expectEqualStrings("short", ed.text.items);
+    try std.testing.expectEqual(0, ed.top);
+    try std.testing.expect(ed.cursor < ed.text.items.len);
+
+    try ed.feed('x');
+    try std.testing.expect(ed.modified());
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "from llm\n" });
+    try std.testing.expect(try ed.reloadIfChanged(true));
+    try std.testing.expectEqualStrings("hort", ed.text.items);
+    try std.testing.expect(mem.find(u8, ed.message.items, "unsaved changes kept") != null);
+    try std.testing.expect(!try ed.reloadIfChanged(true));
+
+    try tmp.dir.deleteFile(io, "f.txt");
+    try std.testing.expect(!try ed.reloadIfChanged(true));
+    try std.testing.expectEqualStrings("hort", ed.text.items);
 }

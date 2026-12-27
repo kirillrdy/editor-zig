@@ -6,6 +6,7 @@ const Grep = @import("Grep.zig");
 const has_gui = @import("builtin").os.tag == .linux;
 const Gui = if (has_gui) @import("Gui.zig") else struct {};
 const Lsp = @import("Lsp.zig");
+const Watch = @import("Watch.zig");
 const display = @import("display.zig");
 const input = @import("input.zig");
 
@@ -69,6 +70,9 @@ pub fn main(init: std.process.Init) !u8 {
     var grep: Grep = .init(gpa, io);
     defer grep.deinit();
 
+    var watch: Watch = .init(gpa, io);
+    defer watch.deinit();
+
     var frame: std.ArrayList(u8) = .empty;
     defer frame.deinit(gpa);
     var buf: [4096]u8 = undefined;
@@ -82,27 +86,29 @@ pub fn main(init: std.process.Init) !u8 {
             if (parsed.key != input.none) try ed.feed(parsed.key);
         }
         if (ed.quit) return 0;
+        _ = try watch.update(&ed);
         try lsp.update(&ed);
         try grep.update(&ed);
         std.mem.copyForwards(u8, &buf, buf[used..len]);
         len -= used;
 
         if (len > 0) {
-            if (!(try wait(30, null, null)).input) {
+            if (!(try wait(30, null, null, null)).input) {
                 if (buf[0] == 0x1b) try ed.feed(input.esc);
                 len -= 1;
                 std.mem.copyForwards(u8, &buf, buf[1..][0..len]);
                 continue;
             }
         } else {
-            if (!(try wait(0, null, null)).input) {
+            if (!(try wait(0, null, null, null)).input) {
                 const size = windowSize();
                 frame.clearRetainingCapacity();
                 try display.render(&ed, &frame, gpa, size.row, size.col);
                 try Io.File.stdout().writeStreamingAll(io, frame.items);
-                const ready = try wait(-1, &lsp, &grep);
+                const ready = try wait(-1, &lsp, &grep, &watch);
                 if (ready.server) try lsp.receive(&ed);
                 if (ready.search) try grep.receive(&ed);
+                if (ready.watch) _ = try watch.receive(&ed);
                 if (!ready.input) continue;
             }
         }
@@ -113,19 +119,21 @@ pub fn main(init: std.process.Init) !u8 {
     }
 }
 
-const Ready = struct { input: bool = false, server: bool = false, search: bool = false };
+const Ready = struct { input: bool = false, server: bool = false, search: bool = false, watch: bool = false };
 
-fn wait(timeout_ms: i32, lsp: ?*const Lsp, grep: ?*const Grep) !Ready {
-    var fds: [4]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+fn wait(timeout_ms: i32, lsp: ?*const Lsp, grep: ?*const Grep, watch: ?*const Watch) !Ready {
+    var fds: [5]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = .{ .fd = stdin, .events = posix.POLL.IN, .revents = 0 };
     if (lsp) |l| fds[1..3].* = l.pollFds();
     if (grep) |g| fds[3] = g.pollFd();
+    if (watch) |w| fds[4] = w.pollFd();
     const rc = posix.system.poll(&fds, fds.len, timeout_ms);
     return switch (posix.errno(rc)) {
         .SUCCESS => .{
             .input = fds[0].revents != 0,
             .server = fds[1].revents != 0,
             .search = fds[3].revents != 0,
+            .watch = fds[4].revents != 0,
         },
         .INTR => .{},
         else => error.PollFailed,
@@ -199,6 +207,7 @@ test {
     }
     _ = Grep;
     _ = Lsp;
+    _ = Watch;
     _ = @import("Completion.zig");
     _ = @import("Diagnostics.zig");
     _ = @import("Picker.zig");

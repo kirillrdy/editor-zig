@@ -9,6 +9,7 @@ const input = @import("input.zig");
 const Editor = @import("Editor.zig");
 const Grep = @import("Grep.zig");
 const Lsp = @import("Lsp.zig");
+const Watch = @import("Watch.zig");
 const config = @import("gui/config.zig");
 const wayland = @import("gui/wayland.zig");
 const Cursor = @import("gui/Cursor.zig");
@@ -21,6 +22,7 @@ gpa: Allocator,
 ed: *Editor,
 lsp: Lsp,
 grep: Grep,
+watch: Watch,
 window: *wayland.Window,
 library: *Library,
 renderer: Renderer,
@@ -69,6 +71,7 @@ pub fn run(init: std.process.Init, ed: *Editor) !void {
         .ed = ed,
         .lsp = .init(gpa, init.io),
         .grep = .init(gpa, init.io),
+        .watch = .init(gpa, init.io),
         .window = window,
         .library = &library,
         .renderer = .{ .gpa = gpa, .library = &library },
@@ -80,6 +83,7 @@ pub fn run(init: std.process.Init, ed: *Editor) !void {
 
 fn deinit(gui: *Gui) void {
     const gpa = gui.gpa;
+    gui.watch.deinit();
     gui.grep.deinit();
     gui.lsp.deinit();
     gui.renderer.deinit();
@@ -115,6 +119,7 @@ fn resize(gui: *Gui) !void {
 }
 
 fn turn(gui: *Gui) !void {
+    if (try gui.watch.update(gui.ed)) gui.dirty = true;
     try gui.lsp.update(gui.ed);
     try gui.grep.update(gui.ed);
     try gui.shareCopied();
@@ -122,13 +127,14 @@ fn turn(gui: *Gui) !void {
     try gui.window.setCursor(.text);
     try gui.window.flush();
 
-    var fds: [5 + 8]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    var fds: [6 + 8]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
     fds[0] = .{ .fd = gui.window.fd, .events = posix.POLL.IN, .revents = 0 };
     fds[1..3].* = gui.lsp.pollFds();
     fds[3] = gui.grep.pollFd();
-    if (gui.pasting) |p| fds[4] = .{ .fd = p.fd, .events = posix.POLL.IN, .revents = 0 };
-    const sending = @min(gui.sending.items.len, fds.len - 5);
-    for (fds[5..][0..sending], gui.sending.items[0..sending]) |*fd, t| fd.* = .{ .fd = t.fd, .events = posix.POLL.OUT, .revents = 0 };
+    fds[4] = gui.watch.pollFd();
+    if (gui.pasting) |p| fds[5] = .{ .fd = p.fd, .events = posix.POLL.IN, .revents = 0 };
+    const sending = @min(gui.sending.items.len, fds.len - 6);
+    for (fds[6..][0..sending], gui.sending.items[0..sending]) |*fd, t| fd.* = .{ .fd = t.fd, .events = posix.POLL.OUT, .revents = 0 };
     _ = try posix.poll(&fds, gui.timeout());
 
     if (fds[1].revents != 0) {
@@ -139,11 +145,14 @@ fn turn(gui: *Gui) !void {
         try gui.grep.receive(gui.ed);
         gui.dirty = true;
     }
-    if (fds[4].revents != 0) try gui.continuePaste();
+    if (fds[4].revents != 0) {
+        if (try gui.watch.receive(gui.ed)) gui.dirty = true;
+    }
+    if (fds[5].revents != 0) try gui.continuePaste();
     var i = sending;
     while (i > 0) {
         i -= 1;
-        if (fds[5 + i].revents != 0) gui.continueTransfer(i);
+        if (fds[6 + i].revents != 0) gui.continueTransfer(i);
     }
     if (fds[0].revents != 0) try gui.window.receive();
     while (gui.window.events.items.len > 0 and !gui.ed.quit) try gui.handle(gui.window.events.orderedRemove(0));
@@ -236,6 +245,7 @@ fn handle(gui: *Gui, event: wayland.Event) !void {
             gui.focused = focused;
             gui.dirty = true;
             gui.repeat = null;
+            if (focused) _ = try gui.ed.reloadIfChanged(false);
         },
         .keymap => |new| {
             if (gui.keymap) |*old| old.deinit();

@@ -1,7 +1,7 @@
 //! Fuzzy finder, modelled on Telescope with its default settings. Finds files
 //! tracked by git (git_files), symbols in the text (lsp_document_symbols),
-//! errors in the text (diagnostics), or places that a language server found
-//! (lsp_references, lsp_definitions).
+//! errors in the text (diagnostics), places that a language server found
+//! (lsp_references and such), or files that were opened (buffers).
 const Picker = @This();
 
 const std = @import("std");
@@ -26,7 +26,7 @@ source: Source,
 /// Backing memory of `items`.
 listing: []u8,
 /// What the query is matched against: file names, "name Kind" for symbols,
-/// messages for problems, or "file:line:column: text" for locations.
+/// messages for problems, or labels made by the caller for locations.
 items: std.ArrayList([]const u8) = .empty,
 
 query: std.ArrayList(u8) = .empty,

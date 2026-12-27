@@ -16,6 +16,7 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
 | Insert | `i a I A o O`, `Esc` to leave |
 | Search | `/text`, `n`, `N` (plain text, not regex) |
 | Files | `Space f` fuzzy-finds files tracked by git |
+| Buffers | `Space b` fuzzy-finds files that were opened before, and returns to the same line |
 | Symbols | `Space s` fuzzy-finds declarations in the current Zig file |
 | Errors | `Space d` fuzzy-finds errors and warnings in the current file |
 | Completion | Opens by itself; `Up`/`Down` choose, `Tab` or `Enter` accepts, `Ctrl-E` closes, `Ctrl-N` opens |

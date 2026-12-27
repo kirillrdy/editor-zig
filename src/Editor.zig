@@ -76,6 +76,12 @@ jumps: std.ArrayList(Jump) = .empty,
 /// Which of `jumps` we are at; the end of the list if not on the way back.
 jump_index: usize = 0,
 
+/// Files that were opened, in that order, with the cursor position they were
+/// left at. The current one is only added when it is left, or when needed.
+buffers: std.ArrayList(Picker.Location) = .empty,
+/// Which of `buffers` was open before the current one.
+alternate: ?usize = null,
+
 /// Command line: `prompt` is ':' or '/'.
 prompt: u8 = ':',
 cmd: std.ArrayList(u8) = .empty,
@@ -164,6 +170,8 @@ pub fn deinit(ed: *Editor) void {
     ed.clearDiagnostics();
     for (ed.jumps.items) |jump| if (jump.path) |p| gpa.free(p);
     ed.jumps.deinit(gpa);
+    for (ed.buffers.items) |buffer| gpa.free(buffer.path);
+    ed.buffers.deinit(gpa);
 }
 
 fn clearGroups(stack: *std.ArrayList(Group), gpa: Allocator) void {
@@ -184,6 +192,7 @@ pub fn open(ed: *Editor, path: []const u8) !void {
     const gpa = ed.gpa;
     const bytes = try ed.load(path);
     errdefer if (bytes) |b| gpa.free(b);
+    if (try ed.rememberBuffer()) |i| ed.alternate = i;
     const new_path = try gpa.dupe(u8, path);
 
     if (ed.path) |old| gpa.free(old);
@@ -250,6 +259,62 @@ fn pickProblem(ed: *Editor) !void {
     const is_zig = syntax.isZig(ed.path orelse "");
     ed.picker = try .initProblems(ed.gpa, ed.io, ed.text.items, is_zig, items);
     ed.mode = .picker;
+}
+
+/// Put the current file and position in `buffers`. Returns its index, or null
+/// for text without a file name.
+fn rememberBuffer(ed: *Editor) !?usize {
+    const path = ed.path orelse return null;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.currentPath(ed.io, &buf) catch return null;
+    const full = try std.fs.path.resolve(ed.gpa, &.{ buf[0..n], path });
+    const start = ed.lineStart(ed.cursor);
+    var buffer: Picker.Location = .{
+        .path = full,
+        .line = mem.countScalar(u8, ed.text.items[0..start], '\n'),
+        .offset = ed.cursor - start,
+    };
+    for (ed.buffers.items, 0..) |*old, i| if (mem.eql(u8, old.path, full)) {
+        ed.gpa.free(full);
+        buffer.path = old.path;
+        old.* = buffer;
+        return i;
+    };
+    errdefer ed.gpa.free(full);
+    try ed.buffers.append(ed.gpa, buffer);
+    return ed.buffers.items.len - 1;
+}
+
+/// <Space>b: pick one of the files that were opened.
+fn pickBuffer(ed: *Editor) !void {
+    const current = try ed.rememberBuffer();
+    const count = ed.buffers.items.len;
+    if (count == 0) return ed.say("No buffers found", .{});
+    var arena: std.heap.ArenaAllocator = .init(ed.gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    // `buffers` changes when the picked file opens.
+    const list = try a.dupe(Picker.Location, ed.buffers.items);
+    const labels = try a.alloc([]const u8, count);
+    for (list, labels, 0..) |*buffer, *label, i| {
+        buffer.path = try a.dupe(u8, buffer.path);
+        const is_current = i == current;
+        label.* = try std.fmt.allocPrint(a, "{d: >[5]} {c}{c} {s}:{d}", .{
+            i + 1,
+            @as(u8, if (is_current) '%' else if (i == ed.alternate) '#' else ' '),
+            @as(u8, if (is_current and ed.modified()) '+' else ' '),
+            ed.relativePath(buffer.path),
+            buffer.line + 1,
+            std.fmt.count("{d}", .{count}),
+        });
+    }
+    try ed.pickLocation(.{
+        .arena = arena,
+        .title = "Buffers",
+        .list = list,
+        .current_path = if (current) |i| list[i].path else "",
+        .current_text = ed.text.items,
+    }, labels);
 }
 
 fn pickerKey(ed: *Editor, k: Key) !void {
@@ -1046,6 +1111,7 @@ fn normalKey(ed: *Editor, k: Key) !void {
             if (k == 'f') return ed.pickFile();
             if (k == 's') return ed.pickSymbol();
             if (k == 'd') return ed.pickProblem();
+            if (k == 'b') return ed.pickBuffer();
             // Not a mapping: space moves right, then the key acts by itself.
             try ed.applyMotion((try ed.motion(' ', n, given)).?);
             ed.goal_col = ed.column(ed.cursor);
@@ -1933,4 +1999,54 @@ test "files round-trip" {
         defer gpa.free(actual);
         try std.testing.expectEqualStrings(content, actual);
     }
+}
+
+test "buffers" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "one", .data = "1\n2\n3 x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "two", .data = "hello\n" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const one = try std.fs.path.join(gpa, &.{ dir, "one" });
+    defer gpa.free(one);
+    const two = try std.fs.path.join(gpa, &.{ dir, "two" });
+    defer gpa.free(two);
+
+    var ed: Editor = .init(gpa, io);
+    defer ed.deinit();
+    for (" b") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("No buffers found", ed.message.items);
+
+    try ed.open(one);
+    for ("Gl") |k| try ed.feed(k);
+    try ed.open(two);
+    try ed.feed('x');
+    for (" b") |k| try ed.feed(k);
+    const items = ed.picker.?.items.items;
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expect(mem.startsWith(u8, items[0], "1 #  "));
+    try std.testing.expect(mem.endsWith(u8, items[0], "one:3"));
+    try std.testing.expect(mem.startsWith(u8, items[1], "2 %+ "));
+    try std.testing.expectEqualStrings("ello", (try previewOf(&ed, "two")).text);
+
+    // Unsaved changes stay.
+    for ("\x17one\r") |k| try ed.feed(k);
+    try std.testing.expect(mem.endsWith(u8, ed.path.?, "two"));
+    try ed.feed('u');
+    for (" bone\r") |k| try ed.feed(k);
+    try std.testing.expect(mem.endsWith(u8, ed.path.?, "one"));
+    try std.testing.expectEqual(5, ed.cursor);
+
+    // Opening a file again does not list it twice.
+    for (" b") |k| try ed.feed(k);
+    try std.testing.expectEqual(2, ed.picker.?.items.items.len);
+    try std.testing.expect(mem.startsWith(u8, ed.picker.?.items.items[1], "2 #  "));
+}
+
+fn previewOf(ed: *Editor, query: []const u8) !Picker.Preview {
+    for (query) |k| try ed.feed(k);
+    return ed.picker.?.preview();
 }

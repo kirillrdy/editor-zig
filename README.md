@@ -1,12 +1,12 @@
-# zvi
+# editor
 
 A very basic vim-like text editor in Zig. Standard library only, no libc on Linux.
 
-    zig build                      # builds zig-out/bin/zvi
+    zig build                      # builds zig-out/bin/editor
     zig build run -- file.txt
     zig build test
 
-`zvi --gui file.txt` opens a window with an animated cursor (Linux with Wayland
+`editor --gui file.txt` opens a window with an animated cursor (Linux with Wayland
 only). Build with `-Doptimize=fast` to make it quicker. Font, colors and cursor
 speed are in `src/gui/config.zig`.
 

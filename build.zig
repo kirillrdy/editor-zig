@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const exe = b.addExecutable(.{
-        .name = "zvi",
+        .name = "editor",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run the editor").dependOn(&run_cmd.step);
 
     // zls runs this step to find errors, and shows them in the editor.
-    const check = b.addExecutable(.{ .name = "zvi", .root_module = exe.root_module });
+    const check = b.addExecutable(.{ .name = "editor", .root_module = exe.root_module });
     b.step("check", "Look for compile errors only").dependOn(&check.step);
 
     const tests = b.addTest(.{ .root_module = exe.root_module });

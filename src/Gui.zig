@@ -65,7 +65,7 @@ pub fn run(init: std.process.Init, ed: *Editor) !void {
     const window = try wayland.Window.open(
         gpa,
         init.environ_map,
-        "zvi",
+        "editor",
         @intCast(library.metrics.width * config.columns),
         @intCast(library.metrics.height * config.rows),
     );
@@ -220,7 +220,7 @@ fn cursorRect(gui: *const Gui) Cursor.Rect {
 fn updateTitle(gui: *Gui) !void {
     var new: std.ArrayList(u8) = .empty;
     errdefer new.deinit(gui.gpa);
-    try new.print(gui.gpa, "{s}{s} - zvi", .{ gui.ed.path orelse "[No Name]", if (gui.ed.modified()) " [+]" else "" });
+    try new.print(gui.gpa, "{s}{s} - editor", .{ gui.ed.path orelse "[No Name]", if (gui.ed.modified()) " [+]" else "" });
     if (std.mem.eql(u8, new.items, gui.title.items)) return new.deinit(gui.gpa);
     gui.title.deinit(gui.gpa);
     gui.title = new;

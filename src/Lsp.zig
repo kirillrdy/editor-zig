@@ -307,7 +307,7 @@ fn launch(lsp: *Lsp, server: usize, root: []const u8) !void {
         .method = "initialize",
         .params = .{
             .processId = null,
-            .clientInfo = .{ .name = "zvi" },
+            .clientInfo = .{ .name = "editor" },
             .rootUri = uri,
             .workspaceFolders = .{.{ .uri = uri, .name = std.fs.path.basename(root) }},
             .capabilities = .{

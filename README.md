@@ -6,6 +6,16 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
     zig build run -- file.txt
     zig build test
 
+## Window
+
+`zvi --gui file.txt` opens a window instead of using the terminal, with a cursor
+that glides to where it goes, like in neovide. It needs Linux with Wayland, and
+draws everything itself. `zig build -Doptimize=fast` makes it noticeably quicker.
+
+Besides the keys below there are `Ctrl` with `+`, `-` and `0` for the size of the
+text, and `Ctrl-Shift-V` to paste. Whatever is copied or deleted also goes to the
+clipboard. Font, colors and the speed of the cursor are in `src/gui/config.zig`.
+
 ## Keys
 
 | | |
@@ -50,6 +60,10 @@ Line numbers are relative to the cursor; the cursor's own line shows its real nu
 - `src/display.zig`: character widths and drawing.
 - `src/input.zig`: terminal bytes to keys.
 - `src/main.zig`: raw mode and the main loop.
+- `src/Gui.zig`: the main loop for the window.
+- `src/gui/`: `Cursor.zig` animates the cursor, `Grid.zig` holds the characters, and
+  `Renderer.zig` draws both. The rest (Wayland, keyboard layouts, fonts) is from
+  [terminal-zig](https://github.com/kirillrdy/terminal-zig), unchanged except for `config.zig`.
 
 ## Finder
 

@@ -98,6 +98,8 @@ prefix: Key = 0,
 
 register: std.ArrayList(u8) = .empty,
 register_linewise: bool = false,
+/// Goes up whenever something is copied, so that others can tell.
+copy_count: usize = 0,
 
 undo_stack: std.ArrayList(Group) = .empty,
 redo_stack: std.ArrayList(Group) = .empty,
@@ -982,6 +984,7 @@ fn yank(ed: *Editor, a: usize, b: usize, linewise: bool) !void {
     ed.register.clearRetainingCapacity();
     try ed.register.appendSlice(ed.gpa, ed.text.items[a..b]);
     ed.register_linewise = linewise;
+    ed.copy_count += 1;
 }
 
 fn put(ed: *Editor, after: bool, n: usize) !void {

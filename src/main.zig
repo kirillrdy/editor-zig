@@ -4,6 +4,8 @@ const posix = std.posix;
 const Io = std.Io;
 const Editor = @import("Editor.zig");
 const Grep = @import("Grep.zig");
+const has_gui = @import("builtin").os.tag == .linux;
+const Gui = if (has_gui) @import("Gui.zig") else struct {};
 const Lsp = @import("Lsp.zig");
 const display = @import("display.zig");
 const input = @import("input.zig");
@@ -26,17 +28,36 @@ pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 2) {
-        std.debug.print("usage: zvi [file]\n", .{});
+    const use_gui = args.len > 1 and std.mem.eql(u8, args[1], "--gui");
+    const files = args[if (use_gui) 2 else 1..];
+    if (files.len > 1) {
+        std.debug.print("usage: zvi [--gui] [file]\n", .{});
         return 2;
     }
 
     var ed: Editor = .init(gpa, io);
     defer ed.deinit();
-    if (args.len == 2) ed.open(args[1]) catch |err| {
-        std.debug.print("zvi: cannot open {s}: {t}\n", .{ args[1], err });
+    if (files.len == 1) ed.open(files[0]) catch |err| {
+        std.debug.print("zvi: cannot open {s}: {t}\n", .{ files[0], err });
         return 1;
     };
+
+    if (use_gui) {
+        if (!has_gui) {
+            std.debug.print("zvi: --gui only works on Linux\n", .{});
+            return 1;
+        }
+        Gui.run(init, &ed) catch |err| {
+            std.debug.print("zvi: {s}\n", .{switch (err) {
+                error.NoWaylandDisplay => "cannot connect to a Wayland compositor",
+                error.FontNotFound => "cannot find a font of fixed width",
+                error.WaylandDisconnected => "the compositor closed the connection",
+                else => @errorName(err),
+            }});
+            return 1;
+        };
+        return 0;
+    }
 
     enterRawMode() catch |err| {
         std.debug.print("zvi: cannot set up the terminal: {t}\n", .{err});
@@ -174,6 +195,18 @@ test {
     _ = Editor;
     _ = display;
     _ = input;
+    if (has_gui) {
+        _ = Gui;
+        _ = @import("gui/Cursor.zig");
+        _ = @import("gui/Grid.zig");
+        _ = @import("gui/Renderer.zig");
+        _ = @import("gui/Keymap.zig");
+        _ = @import("gui/unicode.zig");
+        _ = @import("gui/font/Library.zig");
+        _ = @import("gui/font/Cff.zig");
+        _ = @import("gui/font/png.zig");
+        _ = @import("gui/font/sprites.zig");
+    }
     _ = Grep;
     _ = Lsp;
     _ = @import("Completion.zig");

@@ -14,7 +14,7 @@ speed are in `src/gui/config.zig`.
 
 | | |
 |---|---|
-| Move | `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `gg G`, `f F t T`, `Ctrl-D/U/F/B` |
+| Move | `h j k l`, arrows, `w b e W B E`, `0 ^ $`, `gg G`, `f F t T`, `%` (matching bracket), `Ctrl-D/U/F/B` |
 | Operators | `d c y` + motion, `dd cc yy`, `D C Y S` |
 | Edit | `x X s r J`, `p P`, `u`, `Ctrl-R`, `.` |
 | Insert | `i a I A o O`, `Esc` to leave |

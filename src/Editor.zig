@@ -912,8 +912,72 @@ fn motion(ed: *Editor, k: Key, n: usize, given: bool) !?Motion {
             for (0..n) |_| pos = try ed.find(pos, true) orelse return .{ .pos = null };
             return .{ .pos = pos };
         },
+        '%' => {
+            if (!given) return .{ .pos = try ed.matchingBracket(), .kind = .inclusive };
+            if (n > 100) return .{ .pos = null };
+            const line = std.math.divCeil(usize, n * ed.lineCount(), 100) catch unreachable;
+            return .{ .pos = ed.firstNonBlank(ed.lineOffset(line -| 1)), .kind = .linewise };
+        },
         else => return null,
     }
+}
+
+const Bracket = struct { pos: usize, char: u8, quoted: bool };
+
+fn matchingBracket(ed: *Editor) !?usize {
+    const brackets = try ed.findBrackets();
+    defer ed.gpa.free(brackets);
+    const line_end = ed.lineEnd(ed.cursor);
+    const origin = for (brackets, 0..) |bracket, i| {
+        if (bracket.pos >= line_end) return null;
+        if (bracket.pos >= ed.cursor) break i;
+    } else return null;
+
+    const from = brackets[origin];
+    const forward = isOpener(from.char);
+    const wanted: u8 = switch (from.char) {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        else => unreachable,
+    };
+    var depth: usize = 0;
+    var i = origin;
+    while (true) {
+        const bracket = brackets[i];
+        if (bracket.quoted == from.quoted) {
+            if (bracket.char == from.char) depth += 1;
+            if (bracket.char == wanted) depth -= 1;
+            if (depth == 0) return bracket.pos;
+        }
+        if (i == if (forward) brackets.len - 1 else 0) return null;
+        i = if (forward) i + 1 else i - 1;
+    }
+}
+
+fn findBrackets(ed: *Editor) ![]Bracket {
+    const gpa = ed.gpa;
+    var highlighter: syntax.Highlighter = .{ .language = .of(ed.path orelse "") };
+    defer highlighter.deinit(gpa);
+    var brackets: std.ArrayList(Bracket) = .empty;
+    errdefer brackets.deinit(gpa);
+    var start: usize = 0;
+    var lines = mem.splitScalar(u8, ed.text.items, '\n');
+    while (lines.next()) |line| : (start += line.len + 1) {
+        const styles = try highlighter.run(gpa, line);
+        for (line, 0..) |c, i| if (isOpener(c) or isCloser(c)) try brackets.append(gpa, .{
+            .pos = start + i,
+            .char = c,
+            .quoted = styles.len > 0 and switch (styles[i]) {
+                .string, .escape, .comment => true,
+                else => false,
+            },
+        });
+    }
+    return brackets.toOwnedSlice(gpa);
 }
 
 fn findChar(ed: *const Editor, how: Key, target: Key, n: usize) Motion {
@@ -1234,7 +1298,7 @@ fn normalKey(ed: *Editor, k: Key) !void {
             ed.prefix = k;
             return;
         },
-        'G', 'n', 'N', '*' => if (ed.op == 0) try ed.pushJump(),
+        'G', 'n', 'N', '*', '%' => if (ed.op == 0) try ed.pushJump(),
         ' ' => if (ed.op == 0) {
             ed.prefix = k;
             return;
@@ -1742,6 +1806,32 @@ test "motions" {
     try expectKeys("a\n", "jwwbbeeee", "a\n|");
 }
 
+test "matching bracket" {
+    try expectKeys("a(b[c]d)e", "%", "a(b[c]d|)e");
+    try expectKeys("a(b[c]d)e", "%%", "a|(b[c]d)e");
+    try expectKeys("a(b[c]d)e", "ll%", "a(b[c|]d)e");
+    try expectKeys("{\n (})\n}", "%", "{\n (|})\n}");
+    try expectKeys("((\n))", "%", "((\n)|)");
+    try expectKeys("((\n))", "j%", "(|(\n))");
+    try expectKeys("a (b", "%", "|a (b");
+    try expectKeys("a)", "%", "|a)");
+    try expectKeys("a\n()", "%", "|a\n()");
+    try expectKeys("", "%d%50%", "|");
+    try expectKeys("f(a,\nb) c", "ld%", "f| c");
+    try expectKeys("f(a) c", "lc%x\x1b", "f|x c");
+    try expectKeys("(a) b", "lld%", "| b");
+    try expectKeys("(a)\n(b)", "d%jd%u", "\n|(b)");
+    try expectKeys("x\n(\n)", "j%\x0f", "x\n|(\n)");
+    try expectKeys("a\nb\nc\nd", "50%", "a\n|b\nc\nd");
+    try expectKeys("a\nb\nc\nd", "51%", "a\nb\n|c\nd");
+    try expectKeys("a\nb\nc\nd", "100%", "a\nb\nc\n|d");
+    try expectKeys("a\nb\nc\nd", "101%", "|a\nb\nc\nd");
+    try expectFileKeys("x.zig", "f(')', \"(\"); // )", "%", "f(')', \"(\"|); // )");
+    try expectFileKeys("x.zig", "(\n// )\n)", "%", "(\n// )\n|)");
+    try expectFileKeys("x.zig", "p(\"a{d}\")", "lll%", "p(\"a{d|}\")");
+    try expectFileKeys("x.nix", "{ a = \"}${b}\"; }", "%", "{ a = \"}${b}\"; |}");
+}
+
 test "operators" {
     try expectKeys("foo bar", "dw", "|bar");
     try expectKeys("foo\n  bar", "dw", "|\n  bar");
@@ -2005,7 +2095,7 @@ test "modified tracks undo" {
 test "random keys keep the cursor valid and undo restores the text" {
     const gpa = std.testing.allocator;
     const original = "foo bar.baz\n\n  é日本 x\n\tlast (line)";
-    const keys = "hjklwbeWBE0^$Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN*/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(){}[]";
+    const keys = "hjklwbeWBE0^$%Gg123dcyxXsDCSYpPJrfFtTiaIAoOnN*/.u: \x1b\x1b\x1b\x1b\x1b\r\x7f\x12\x04\x15é日(){}[]";
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
     var codepoints: [keys.len + 2]Key = undefined;

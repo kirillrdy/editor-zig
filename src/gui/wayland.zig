@@ -50,14 +50,159 @@ const SelectionState = struct {
     copied: []const u8 = "",
 };
 
-const Requests = struct { set_selection: u16, destroy_source: u16, receive: u16, destroy_offer: u16 };
+const Display = struct {
+    const Request = enum(u16) { sync, get_registry };
+    const Event = enum(u16) { @"error", delete_id, _ };
+};
 
-fn requestsOf(s: Selection) Requests {
-    return switch (s) {
-        .clipboard => .{ .set_selection = 1, .destroy_source = 1, .receive = 1, .destroy_offer = 2 },
-        .primary => .{ .set_selection = 0, .destroy_source = 1, .receive = 0, .destroy_offer = 1 },
-    };
-}
+const Registry = struct {
+    const Request = enum(u16) { bind };
+    const Event = enum(u16) { global, global_remove, _ };
+};
+
+const Compositor = struct {
+    const Request = enum(u16) { create_surface };
+};
+
+const Shm = struct {
+    const Request = enum(u16) { create_pool };
+};
+
+const ShmPool = struct {
+    const Request = enum(u16) { create_buffer, destroy };
+};
+
+const WlBuffer = struct {
+    const Request = enum(u16) { destroy };
+};
+
+const Surface = struct {
+    const Request = enum(u16) { destroy, attach, damage, frame, set_opaque_region, set_input_region, commit, set_buffer_transform, set_buffer_scale, damage_buffer };
+    const Event = enum(u16) { enter, leave, preferred_buffer_scale, _ };
+};
+
+const WmBase = struct {
+    const Request = enum(u16) { destroy, create_positioner, get_xdg_surface, pong };
+};
+
+const XdgSurface = struct {
+    const Request = enum(u16) { destroy, get_toplevel, get_popup, set_window_geometry, ack_configure };
+};
+
+const Toplevel = struct {
+    const Request = enum(u16) { destroy, set_parent, set_title, set_app_id };
+    const Event = enum(u16) { configure, close, _ };
+};
+
+const DecorationManager = struct {
+    const Request = enum(u16) { destroy, get_toplevel_decoration };
+};
+
+const Decoration = struct {
+    const Request = enum(u16) { destroy, set_mode };
+};
+
+const ScaleManager = struct {
+    const Request = enum(u16) { destroy, get_fractional_scale };
+};
+
+const Viewporter = struct {
+    const Request = enum(u16) { destroy, get_viewport };
+};
+
+const Viewport = struct {
+    const Request = enum(u16) { destroy, set_source, set_destination };
+};
+
+const CursorManager = struct {
+    const Request = enum(u16) { destroy, get_pointer };
+};
+
+const CursorDevice = struct {
+    const Request = enum(u16) { destroy, set_shape };
+};
+
+const Seat = struct {
+    const Request = enum(u16) { get_pointer, get_keyboard };
+    const Event = enum(u16) { capabilities, name, _ };
+};
+
+const Pointer = struct {
+    const Request = enum(u16) { set_cursor, release };
+    const Event = enum(u16) { enter, leave, motion, button, axis, frame, axis_source, axis_stop, axis_discrete, axis_value120, _ };
+};
+
+const Keyboard = struct {
+    const Request = enum(u16) { release };
+    const Event = enum(u16) { keymap, enter, leave, key, modifiers, repeat_info, _ };
+};
+
+const SelectionManager = struct {
+    const Request = enum(u16) { create_source, get_device };
+};
+
+const SelectionSource = struct {
+    const Request = enum(u16) { offer, destroy };
+};
+
+const SelectionOffer = struct {
+    const Event = enum(u16) { offer, _ };
+};
+
+const DataDevice = struct {
+    const Request = enum(u16) { start_drag, set_selection };
+    const Event = enum(u16) { data_offer, enter, leave, motion, drop, selection };
+};
+
+const DataSource = struct {
+    const Event = enum(u16) { target, send, cancelled };
+};
+
+const DataOffer = struct {
+    const Request = enum(u16) { accept, receive, destroy };
+};
+
+const PrimaryDevice = struct {
+    const Request = enum(u16) { set_selection };
+    const Event = enum(u16) { data_offer, selection };
+};
+
+const PrimarySource = struct {
+    const Event = enum(u16) { send, cancelled };
+};
+
+const PrimaryOffer = struct {
+    const Request = enum(u16) { receive, destroy };
+};
+
+const SelectionOpcodes = struct {
+    set_selection: u16,
+    receive: u16,
+    destroy_offer: u16,
+    data_offer: u16,
+    selection: u16,
+    send: u16,
+    cancelled: u16,
+
+    fn of(selection: Selection) SelectionOpcodes {
+        return switch (selection) {
+            .clipboard => .from(DataDevice, DataSource, DataOffer),
+            .primary => .from(PrimaryDevice, PrimarySource, PrimaryOffer),
+        };
+    }
+
+    fn from(Device: type, Source: type, OfferType: type) SelectionOpcodes {
+        return .{
+            .set_selection = @backingInt(Device.Request.set_selection),
+            .receive = @backingInt(OfferType.Request.receive),
+            .destroy_offer = @backingInt(OfferType.Request.destroy),
+            .data_offer = @backingInt(Device.Event.data_offer),
+            .selection = @backingInt(Device.Event.selection),
+            .send = @backingInt(Source.Event.send),
+            .cancelled = @backingInt(Source.Event.cancelled),
+        };
+    }
+};
 
 pub const Window = struct {
     gpa: Allocator,
@@ -117,29 +262,29 @@ pub const Window = struct {
         errdefer w.close();
         w.fd = try connect(environ);
 
-        w.registry = try w.newId();
-        try w.request(display, 1, .{w.registry});
+        w.registry = w.newId();
+        try w.request(display, Display.Request.get_registry, .{w.registry});
         try w.roundtrip();
         if (w.compositor == 0 or w.shm == 0 or w.wm_base == 0) return error.UnsupportedCompositor;
 
-        w.surface = try w.create(w.compositor, 0, .{});
-        w.xdg_surface = try w.create(w.wm_base, 2, .{w.surface});
-        w.toplevel = try w.create(w.xdg_surface, 1, .{});
-        try w.request(w.toplevel, 3, .{app_id});
+        w.surface = try w.create(w.compositor, Compositor.Request.create_surface, .{});
+        w.xdg_surface = try w.create(w.wm_base, WmBase.Request.get_xdg_surface, .{w.surface});
+        w.toplevel = try w.create(w.xdg_surface, XdgSurface.Request.get_toplevel, .{});
+        try w.request(w.toplevel, Toplevel.Request.set_app_id, .{app_id});
         try w.setTitle(app_id);
         if (w.decoration_manager != 0) {
-            const decoration = try w.create(w.decoration_manager, 1, .{w.toplevel});
-            try w.request(decoration, 1, .{@as(u32, 2)});
+            const decoration = try w.create(w.decoration_manager, DecorationManager.Request.get_toplevel_decoration, .{w.toplevel});
+            try w.request(decoration, Decoration.Request.set_mode, .{@as(u32, 2)});
         }
         if (w.scale_manager != 0 and w.viewporter != 0) {
-            w.fractional_scale = try w.create(w.scale_manager, 1, .{w.surface});
-            w.viewport = try w.create(w.viewporter, 1, .{w.surface});
+            w.fractional_scale = try w.create(w.scale_manager, ScaleManager.Request.get_fractional_scale, .{w.surface});
+            w.viewport = try w.create(w.viewporter, Viewporter.Request.get_viewport, .{w.surface});
         }
         for ([_]Selection{ .clipboard, .primary }) |s| {
             const state = &w.selections[@backingInt(s)];
-            if (state.manager != 0 and w.seat != 0) state.device = try w.create(state.manager, 1, .{w.seat});
+            if (state.manager != 0 and w.seat != 0) state.device = try w.create(state.manager, SelectionManager.Request.get_device, .{w.seat});
         }
-        try w.request(w.surface, 6, .{});
+        try w.request(w.surface, Surface.Request.commit, .{});
         while (!w.configured) try w.wait();
         return w;
     }
@@ -184,13 +329,13 @@ pub const Window = struct {
         while (len > 0 and len < title.len and title[len] & 0xC0 == 0x80) len -= 1;
         const text = title[0..len];
         if (!std.unicode.utf8ValidateSlice(text) or std.mem.findScalar(u8, text, 0) != null) return;
-        try w.request(w.toplevel, 2, .{text});
+        try w.request(w.toplevel, Toplevel.Request.set_title, .{text});
     }
 
     pub fn setCursor(w: *Window, cursor: Cursor) !void {
         const serial = w.enter_serial orelse return;
         if (w.cursor_device == 0 or w.cursor == cursor) return;
-        try w.request(w.cursor_device, 1, .{ serial, @as(u32, @backingInt(cursor)) });
+        try w.request(w.cursor_device, CursorDevice.Request.set_shape, .{ serial, @as(u32, @backingInt(cursor)) });
         w.cursor = cursor;
     }
 
@@ -213,7 +358,7 @@ pub const Window = struct {
             } else if (b.width == width and b.height == height) {
                 return b;
             } else {
-                try w.request(b.id, 0, .{});
+                try w.request(b.id, WlBuffer.Request.destroy, .{});
                 _ = w.buffers.swapRemove(i);
                 w.freeBuffer(b);
             }
@@ -242,10 +387,10 @@ pub const Window = struct {
         if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.OutOfMemory;
         const memory = try posix.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
         errdefer posix.munmap(memory);
-        const pool = try w.create(w.shm, 0, .{@as(u32, @intCast(size))});
+        const pool = try w.create(w.shm, Shm.Request.create_pool, .{@as(u32, @intCast(size))});
         const xrgb = 1;
-        const id = try w.create(pool, 0, .{ @as(u32, 0), @as(u32, @intCast(width)), @as(u32, @intCast(height)), @as(u32, @intCast(stride)), @as(u32, xrgb) });
-        try w.request(pool, 1, .{});
+        const id = try w.create(pool, ShmPool.Request.create_buffer, .{ @as(u32, 0), @as(u32, @intCast(width)), @as(u32, @intCast(height)), @as(u32, @intCast(stride)), @as(u32, xrgb) });
+        try w.request(pool, ShmPool.Request.destroy, .{});
         const b = try w.gpa.create(Buffer);
         errdefer w.gpa.destroy(b);
         b.* = .{ .id = id, .memory = memory, .width = width, .height = height };
@@ -256,12 +401,12 @@ pub const Window = struct {
     pub fn present(w: *Window, b: *Buffer, top: usize, bottom: usize) !void {
         b.busy = true;
         if (w.viewport != 0) {
-            try w.request(w.viewport, 2, .{ w.width, w.height });
-        } else try w.request(w.surface, 8, .{w.scale / 120});
-        try w.request(w.surface, 1, .{ b.id, @as(u32, 0), @as(u32, 0) });
-        try w.request(w.surface, 9, .{ @as(u32, 0), @as(u32, @intCast(top)), @as(u32, @intCast(b.width)), @as(u32, @intCast(bottom - top)) });
-        w.frame_callback = try w.create(w.surface, 3, .{});
-        try w.request(w.surface, 6, .{});
+            try w.request(w.viewport, Viewport.Request.set_destination, .{ w.width, w.height });
+        } else try w.request(w.surface, Surface.Request.set_buffer_scale, .{w.scale / 120});
+        try w.request(w.surface, Surface.Request.attach, .{ b.id, @as(u32, 0), @as(u32, 0) });
+        try w.request(w.surface, Surface.Request.damage_buffer, .{ @as(u32, 0), @as(u32, @intCast(top)), @as(u32, @intCast(b.width)), @as(u32, @intCast(bottom - top)) });
+        w.frame_callback = try w.create(w.surface, Surface.Request.frame, .{});
+        try w.request(w.surface, Surface.Request.commit, .{});
     }
 
     pub fn copy(w: *Window, which: Selection, text: []const u8) !void {
@@ -270,11 +415,11 @@ pub const Window = struct {
         const owned = try w.gpa.dupe(u8, text);
         w.gpa.free(s.copied);
         s.copied = owned;
-        const r = requestsOf(which);
-        if (s.source != 0) try w.request(s.source, r.destroy_source, .{});
-        s.source = try w.create(s.manager, 0, .{});
-        for (text_types) |t| try w.request(s.source, 0, .{t});
-        try w.request(s.device, r.set_selection, .{ s.source, w.serial });
+        const r = SelectionOpcodes.of(which);
+        if (s.source != 0) try w.request(s.source, SelectionSource.Request.destroy, .{});
+        s.source = try w.create(s.manager, SelectionManager.Request.create_source, .{});
+        for (text_types) |t| try w.request(s.source, SelectionSource.Request.offer, .{t});
+        try w.send(s.device, r.set_selection, .{ s.source, w.serial });
     }
 
     pub fn paste(w: *Window, which: Selection) !?posix.fd_t {
@@ -288,23 +433,27 @@ pub const Window = struct {
             _ = linux.close(pipe[1]);
             return err;
         };
-        try w.request(offer.id, requestsOf(which).receive, .{text_types[text_type]});
+        try w.send(offer.id, SelectionOpcodes.of(which).receive, .{text_types[text_type]});
         return pipe[0];
     }
 
-    fn newId(w: *Window) !u32 {
+    fn newId(w: *Window) u32 {
         if (w.free_ids.pop()) |id| return id;
         defer w.next_id += 1;
         return w.next_id;
     }
 
-    fn create(w: *Window, object: u32, opcode: u16, args: anytype) !u32 {
-        const id = try w.newId();
+    fn create(w: *Window, object: u32, opcode: anytype, args: anytype) !u32 {
+        const id = w.newId();
         try w.request(object, opcode, .{id} ++ args);
         return id;
     }
 
-    fn request(w: *Window, object: u32, opcode: u16, args: anytype) !void {
+    fn request(w: *Window, object: u32, opcode: anytype, args: anytype) !void {
+        try w.send(object, @backingInt(opcode), args);
+    }
+
+    fn send(w: *Window, object: u32, opcode: u16, args: anytype) !void {
         const start = w.out.items.len;
         errdefer w.out.shrinkRetainingCapacity(start);
         try w.word(object);
@@ -363,7 +512,7 @@ pub const Window = struct {
     }
 
     fn roundtrip(w: *Window) !void {
-        w.sync = try w.create(display, 0, .{});
+        w.sync = try w.create(display, Display.Request.sync, .{});
         while (w.sync != 0) try w.wait();
     }
 
@@ -453,33 +602,33 @@ pub const Window = struct {
 
     fn dispatch(w: *Window, object: u32, opcode: u16, args: *Args) !void {
         if (object == 0) return error.WaylandProtocol;
-        if (object == display) switch (opcode) {
-            0 => {
+        if (object == display) switch (@as(Display.Event, @fromBackingInt(opcode))) {
+            .@"error" => {
                 const id = try args.uint();
                 const code = try args.uint();
                 std.log.err("wayland: object {d}, code {d}: {s}", .{ id, code, try args.string() });
                 return error.WaylandProtocol;
             },
-            1 => try w.free_ids.append(w.gpa, try args.uint()),
+            .delete_id => try w.free_ids.append(w.gpa, try args.uint()),
             else => {},
         } else if (object == w.registry) {
-            if (opcode == 0) try w.global(args);
+            if (opcode == @backingInt(Registry.Event.global)) try w.global(args);
         } else if (object == w.sync) {
             w.sync = 0;
         } else if (object == w.frame_callback) {
             w.frame_callback = 0;
             try w.emit(.frame);
         } else if (object == w.wm_base) {
-            try w.request(w.wm_base, 3, .{try args.uint()});
-        } else if (object == w.toplevel) switch (opcode) {
-            0 => {
+            try w.request(w.wm_base, WmBase.Request.pong, .{try args.uint()});
+        } else if (object == w.toplevel) switch (@as(Toplevel.Event, @fromBackingInt(opcode))) {
+            .configure => {
                 w.pending_width = try args.uint();
                 w.pending_height = try args.uint();
             },
-            1 => try w.emit(.close),
+            .close => try w.emit(.close),
             else => {},
         } else if (object == w.xdg_surface) {
-            try w.request(w.xdg_surface, 4, .{try args.uint()});
+            try w.request(w.xdg_surface, XdgSurface.Request.ack_configure, .{try args.uint()});
             const width = if (w.pending_width == 0) w.width else w.pending_width;
             const height = if (w.pending_height == 0) w.height else w.pending_height;
             if (!w.configured or width != w.width or height != w.height) {
@@ -489,11 +638,11 @@ pub const Window = struct {
                 try w.emit(.resize);
             }
         } else if (object == w.surface) {
-            if (opcode == 2 and w.fractional_scale == 0) try w.setScale(try args.uint() *| 120);
+            if (opcode == @backingInt(Surface.Event.preferred_buffer_scale) and w.fractional_scale == 0) try w.setScale(try args.uint() *| 120);
         } else if (object == w.fractional_scale) {
             try w.setScale(try args.uint());
         } else if (object == w.seat) {
-            if (opcode == 0) try w.seatCapabilities(try args.uint());
+            if (opcode == @backingInt(Seat.Event.capabilities)) try w.seatCapabilities(try args.uint());
         } else if (object == w.pointer) {
             try w.pointerEvent(opcode, args);
         } else if (object == w.keyboard) {
@@ -527,8 +676,8 @@ pub const Window = struct {
             if (!std.mem.eql(u8, interface, wanted) or id.* != 0 or version < min_version) continue;
             const bound = @min(version, max_version);
             if (id == &w.seat) w.seat_version = bound;
-            id.* = try w.newId();
-            try w.request(w.registry, 0, .{ name, wanted, bound, id.* });
+            id.* = w.newId();
+            try w.request(w.registry, Registry.Request.bind, .{ name, wanted, bound, id.* });
         }
     }
 
@@ -543,58 +692,59 @@ pub const Window = struct {
         const has_pointer = capabilities & 1 != 0;
         const has_keyboard = capabilities & 2 != 0;
         if (has_pointer and w.pointer == 0) {
-            w.pointer = try w.create(w.seat, 0, .{});
-            if (w.cursor_manager != 0) w.cursor_device = try w.create(w.cursor_manager, 1, .{w.pointer});
+            w.pointer = try w.create(w.seat, Seat.Request.get_pointer, .{});
+            if (w.cursor_manager != 0) w.cursor_device = try w.create(w.cursor_manager, CursorManager.Request.get_pointer, .{w.pointer});
         }
         if (!has_pointer and w.pointer != 0) {
-            if (w.cursor_device != 0) try w.request(w.cursor_device, 0, .{});
-            if (w.seat_version >= 3) try w.request(w.pointer, 1, .{});
+            if (w.cursor_device != 0) try w.request(w.cursor_device, CursorDevice.Request.destroy, .{});
+            if (w.seat_version >= 3) try w.request(w.pointer, Pointer.Request.release, .{});
             w.cursor_device = 0;
             w.enter_serial = null;
             w.pointer = 0;
         }
-        if (has_keyboard and w.keyboard == 0) w.keyboard = try w.create(w.seat, 1, .{});
+        if (has_keyboard and w.keyboard == 0) w.keyboard = try w.create(w.seat, Seat.Request.get_keyboard, .{});
         if (!has_keyboard and w.keyboard != 0) {
-            if (w.seat_version >= 3) try w.request(w.keyboard, 0, .{});
+            if (w.seat_version >= 3) try w.request(w.keyboard, Keyboard.Request.release, .{});
             w.keyboard = 0;
             try w.emit(.{ .focus = false });
         }
     }
 
     fn pointerEvent(w: *Window, opcode: u16, args: *Args) !void {
-        switch (opcode) {
-            0 => {
+        const event: Pointer.Event = @fromBackingInt(opcode);
+        switch (event) {
+            .enter => {
                 w.enter_serial = try args.uint();
                 w.cursor = null;
                 _ = try args.uint();
                 try w.emit(.{ .pointer = .{ .x = try args.fixed(), .y = try args.fixed() } });
             },
-            1 => {
+            .leave => {
                 w.enter_serial = null;
                 try w.emit(.pointer_left);
             },
-            2 => {
+            .motion => {
                 _ = try args.uint();
                 try w.emit(.{ .pointer = .{ .x = try args.fixed(), .y = try args.fixed() } });
             },
-            3 => {
+            .button => {
                 w.serial = try args.uint();
                 _ = try args.uint();
                 const code = try args.uint();
                 try w.emit(.{ .button = .{ .code = code, .pressed = try args.uint() == 1 } });
             },
-            4 => {
+            .axis => {
                 _ = try args.uint();
                 const vertical = try args.uint() == 0;
                 const value = try args.fixed();
                 if (vertical) w.axis_pixels += value;
                 if (w.seat_version < 5) try w.scrollFrame();
             },
-            5 => try w.scrollFrame(),
-            8, 9 => {
+            .frame => try w.scrollFrame(),
+            .axis_discrete, .axis_value120 => {
                 const vertical = try args.uint() == 0;
                 const value: f32 = @floatFromInt(try args.int());
-                if (vertical) w.axis_clicks += if (opcode == 9) value / 120 else value;
+                if (vertical) w.axis_clicks += if (event == .axis_value120) value / 120 else value;
             },
             else => {},
         }
@@ -607,8 +757,8 @@ pub const Window = struct {
     }
 
     fn keyboardEvent(w: *Window, opcode: u16, args: *Args) !void {
-        switch (opcode) {
-            0 => {
+        switch (@as(Keyboard.Event, @fromBackingInt(opcode))) {
+            .keymap => {
                 const format = try args.uint();
                 const fd = try w.takeFd();
                 defer _ = linux.close(fd);
@@ -623,24 +773,24 @@ pub const Window = struct {
                 errdefer keymap.deinit();
                 try w.emit(.{ .keymap = keymap });
             },
-            1 => {
+            .enter => {
                 w.serial = try args.uint();
                 try w.emit(.{ .focus = true });
             },
-            2 => try w.emit(.{ .focus = false }),
-            3 => {
+            .leave => try w.emit(.{ .focus = false }),
+            .key => {
                 w.serial = try args.uint();
                 _ = try args.uint();
                 const code = try args.uint();
                 const state = try args.uint();
                 if (state <= 1) try w.emit(.{ .key = .{ .code = code +| 8, .pressed = state == 1 } });
             },
-            4 => {
+            .modifiers => {
                 _ = try args.uint();
                 const active = try args.uint() | try args.uint() | try args.uint();
                 try w.emit(.{ .modifiers = .{ .active = @bitCast(@as(u8, @truncate(active))), .layout = try args.uint() } });
             },
-            5 => {
+            .repeat_info => {
                 w.repeat_rate = @intCast(@max(0, try args.int()));
                 w.repeat_delay = @intCast(@max(0, try args.int()));
             },
@@ -650,15 +800,14 @@ pub const Window = struct {
 
     fn selectionEvent(w: *Window, object: u32, opcode: u16, args: *Args) !bool {
         for (&w.selections, [_]Selection{ .clipboard, .primary }) |*s, which| {
-            const r = requestsOf(which);
-            const chosen: u16 = if (which == .clipboard) 5 else 1;
+            const r = SelectionOpcodes.of(which);
             if (object == s.device) {
-                if (opcode == 0) {
-                    if (s.announced) |old| try w.request(old.id, r.destroy_offer, .{});
+                if (opcode == r.data_offer) {
+                    if (s.announced) |old| try w.send(old.id, r.destroy_offer, .{});
                     s.announced = .{ .id = try args.uint() };
-                } else if (opcode == chosen) {
+                } else if (opcode == r.selection) {
                     const id = try args.uint();
-                    if (s.offer) |old| if (old.id != id) try w.request(old.id, r.destroy_offer, .{});
+                    if (s.offer) |old| if (old.id != id) try w.send(old.id, r.destroy_offer, .{});
                     s.offer = null;
                     if (s.announced) |a| if (a.id == id) {
                         s.offer = a;
@@ -668,17 +817,16 @@ pub const Window = struct {
                 return true;
             }
             if (object == s.source) {
-                const send: u16, const cancelled: u16 = if (which == .clipboard) .{ 1, 2 } else .{ 0, 1 };
-                if (opcode == send) {
+                if (opcode == r.send) {
                     try w.emit(.{ .send = .{ .fd = try w.takeFd(), .selection = which } });
-                } else if (opcode == cancelled) {
-                    try w.request(s.source, r.destroy_source, .{});
+                } else if (opcode == r.cancelled) {
+                    try w.request(s.source, SelectionSource.Request.destroy, .{});
                     s.source = 0;
                 }
                 return true;
             }
             for ([_]*?Offer{ &s.announced, &s.offer }) |slot| if (slot.*) |*offer| if (offer.id == object) {
-                if (opcode != 0) return true;
+                if (opcode != @backingInt(SelectionOffer.Event.offer)) return true;
                 const mime = try args.string();
                 for (text_types, 0..) |t, i| {
                     if (std.mem.eql(u8, t, mime)) offer.text_type = @min(i, offer.text_type orelse i);

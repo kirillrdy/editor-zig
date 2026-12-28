@@ -7,8 +7,8 @@ const Io = std.Io;
 const Allocator = mem.Allocator;
 const Editor = @import("Editor.zig");
 const input = @import("input.zig");
-const Lsp = @import("Lsp.zig");
 const Picker = @import("Picker.zig");
+const pipe = @import("pipe.zig");
 
 const max_results = 10_000;
 
@@ -79,23 +79,19 @@ fn launch(grep: *Grep, pattern: []const u8, regex: bool) !void {
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    try Lsp.setNonBlocking(grep.child.?.stdout.?.handle);
+    try pipe.setNonBlocking(grep.child.?.stdout.?.handle);
 }
 
 pub fn receive(grep: *Grep, ed: *Editor) !void {
     const picker = searchPicker(ed) orelse return grep.stop();
     const child = if (grep.child) |*c| c else return;
-    var done = false;
-    for (0..16) |_| {
-        const space = try grep.incoming.addManyAsSlice(grep.gpa, 64 * 1024);
-        const result = child.stdout.?.readStreaming(grep.io, &.{space});
-        const n = result catch 0;
-        grep.incoming.shrinkRetainingCapacity(grep.incoming.items.len - space.len + n);
-        if (result) |_| {} else |err| {
-            done = err != error.WouldBlock;
-            break;
+    const done = for (0..16) |_| {
+        switch (try pipe.read(grep.gpa, grep.io, child.stdout.?, &grep.incoming)) {
+            .data => {},
+            .would_block => break false,
+            .closed => break true,
         }
-    }
+    } else false;
     const full = try grep.passOn(picker);
     if (full or done) grep.stop();
     const source = &picker.source.grep;

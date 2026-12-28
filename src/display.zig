@@ -1,5 +1,6 @@
 const std = @import("std");
 const mem = std.mem;
+const Io = std.Io;
 const Allocator = mem.Allocator;
 const Completion = @import("Completion.zig");
 const Diagnostics = @import("Diagnostics.zig");
@@ -45,15 +46,14 @@ pub fn textWidth(text: []const u8) usize {
     return col;
 }
 
-fn drawText(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, left: usize, cols: usize) !void {
-    return drawStyled(out, gpa, text, &.{}, &.{}, left, cols);
+fn drawText(out: *Io.Writer, text: []const u8, left: usize, cols: usize) !void {
+    return drawStyled(out, text, &.{}, &.{}, left, cols);
 }
 
 const Range = struct { start: usize, end: usize };
 
 fn drawStyled(
-    out: *std.ArrayList(u8),
-    gpa: Allocator,
+    out: *Io.Writer,
     text: []const u8,
     styles: []const syntax.Style,
     underlined: []const Range,
@@ -70,7 +70,7 @@ fn drawStyled(
         const next = col + c.width;
         if (c.cp == '\t' or (c.width > 0 and (col < left or next > right))) {
             const visible = @min(next, right) -| @max(col, left);
-            try out.appendNTimes(gpa, ' ', visible);
+            try out.splatByteAll(' ', visible);
         } else if (col >= left) {
             const style = if (styles.len > 0) styles[i] else .none;
             const underline = for (underlined) |range| {
@@ -79,19 +79,19 @@ fn drawStyled(
             if (style != current or underline != is_underlined) {
                 current = style;
                 is_underlined = underline;
-                try out.appendSlice(gpa, style.code());
-                if (underline) try out.appendSlice(gpa, "\x1b[4m");
+                try out.writeAll(style.code());
+                if (underline) try out.writeAll("\x1b[4m");
             }
             if (c.cp) |cp| switch (cp) {
-                0...0x1f, 0x7f => try out.appendSlice(gpa, &.{ '^', @as(u8, @intCast(cp)) ^ 0x40 }),
+                0...0x1f, 0x7f => try out.writeAll(&.{ '^', @as(u8, @intCast(cp)) ^ 0x40 }),
                 0x200e, 0x200f, 0x202a...0x202e, 0x2060...0x2069 => {},
-                else => try out.appendSlice(gpa, text[i..][0..c.len]),
-            } else try out.append(gpa, '?');
+                else => try out.writeAll(text[i..][0..c.len]),
+            } else try out.writeByte('?');
         }
         i += c.len;
         col = next;
     }
-    if (current != .none or is_underlined) try out.appendSlice(gpa, syntax.Style.none.code());
+    if (current != .none or is_underlined) try out.writeAll(syntax.Style.none.code());
 }
 
 fn gutterWidth(line_count: usize, cols: usize) usize {
@@ -99,10 +99,10 @@ fn gutterWidth(line_count: usize, cols: usize) usize {
     return if (cols >= width + 10) @intCast(width) else 0;
 }
 
-pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !void {
+pub fn render(ed: *Editor, out: *Io.Writer, gpa: Allocator, rows: usize, cols: usize) !void {
     const text = ed.text.items;
-    const diagnostics: Diagnostics = ed.diagnostics orelse .{ .arena = undefined, .items = &.{} };
-    const signs: usize = if (diagnostics.items.len > 0 and cols > 20) 2 else 0;
+    const diagnostics: []const Diagnostics.Item = if (ed.diagnostics) |d| d.items else &.{};
+    const signs: usize = if (diagnostics.len > 0 and cols > 20) 2 else 0;
     const numbers = gutterWidth(mem.countScalar(u8, text, '\n') + 1, cols - signs);
     const gutter = signs + numbers;
     const text_cols = cols - gutter;
@@ -117,7 +117,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
     if (col < ed.left) ed.left = col;
     if (col >= ed.left + text_cols) ed.left = col - text_cols + 1;
 
-    try out.appendSlice(gpa, "\x1b[?25l\x1b[H");
+    try out.writeAll("\x1b[?25l\x1b[H");
 
     var highlighter: syntax.Highlighter = .{ .language = .of(ed.path orelse "") };
     defer highlighter.deinit(gpa);
@@ -130,30 +130,30 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
     for (ed.top..ed.top + height) |row| {
         if (start) |s| {
             const end = ed.lineEnd(s);
-            const in_line = diagnostics.inLine(s, end);
+            const in_line = Diagnostics.inLine(diagnostics, s, end);
             const worst = Diagnostics.worst(in_line);
             if (signs > 0) {
                 if (worst) |item|
-                    try out.print(gpa, "{s}{c} \x1b[m", .{ item.severity.code(), item.severity.sign() })
+                    try out.print("{s}{c} \x1b[m", .{ item.severity.code(), item.severity.sign() })
                 else
-                    try out.appendSlice(gpa, "  ");
+                    try out.writeAll("  ");
             }
             if (numbers > 0) {
                 const number = if (row == line) line + 1 else @max(row, line) - @min(row, line);
-                if (row != line) try out.appendSlice(gpa, "\x1b[2m");
-                try out.print(gpa, "{d: >[1]} ", .{ number, numbers - 1 });
-                if (row != line) try out.appendSlice(gpa, "\x1b[m");
+                if (row != line) try out.writeAll("\x1b[2m");
+                try out.print("{d: >[1]} ", .{ number, numbers - 1 });
+                if (row != line) try out.writeAll("\x1b[m");
             }
             const styles = try highlighter.run(gpa, text[s..end]);
             var buf: [16]Range = undefined;
             const underlined = underlines(diagnostics, text, s, end, &buf);
-            try drawStyled(out, gpa, text[s..end], styles, underlined, ed.left, text_cols);
+            try drawStyled(out, text[s..end], styles, underlined, ed.left, text_cols);
             if (row == line) if (worst) |item| {
                 hidden_message = !try drawMessage(out, gpa, in_line.len, item, textWidth(text[s..end]) -| ed.left, text_cols);
             };
             start = if (end < text.len) end + 1 else null;
-        } else try out.append(gpa, '~');
-        try out.appendSlice(gpa, "\x1b[K\r\n");
+        } else try out.writeByte('~');
+        try out.writeAll("\x1b[K\r\n");
     }
 
     var status: std.ArrayList(u8) = .empty;
@@ -164,10 +164,10 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
         line + 1,
         col + 1,
     });
-    try out.appendSlice(gpa, "\x1b[7m");
-    try drawText(out, gpa, status.items, 0, cols);
-    try out.appendNTimes(gpa, ' ', cols -| textWidth(status.items));
-    try out.appendSlice(gpa, "\x1b[m\r\n");
+    try out.writeAll("\x1b[7m");
+    try drawText(out, status.items, 0, cols);
+    try out.splatByteAll(' ', cols -| textWidth(status.items));
+    try out.writeAll("\x1b[m\r\n");
 
     var cur_row = line - ed.top + 1;
     var cur_col = gutter + col - ed.left + 1;
@@ -179,7 +179,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
             defer buf.deinit(gpa);
             try buf.append(gpa, ed.prompt);
             try buf.appendSlice(gpa, ed.cmd.items);
-            try drawText(out, gpa, buf.items, scroll, cols);
+            try drawText(out, buf.items, scroll, cols);
             cur_row = height + 2;
             cur_col = width - scroll + 1;
         },
@@ -189,17 +189,17 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
                 const detail = c.selectedItem().detail;
                 if (detail.len > 0) hint = firstLine(detail);
             } else if (ed.message.items.len > 0) hint = ed.message.items;
-            try drawText(out, gpa, hint, 0, cols);
+            try drawText(out, hint, 0, cols);
         },
         .normal => if (hidden_message and ed.message.items.len == 0) {
-            const item = Diagnostics.worst(diagnostics.inLine(line_start, ed.lineEnd(line_start))).?;
-            try out.appendSlice(gpa, item.severity.code());
-            try drawText(out, gpa, firstLine(item.message), 0, cols);
-            try out.appendSlice(gpa, "\x1b[m");
-        } else try drawText(out, gpa, ed.message.items, 0, cols),
+            const item = Diagnostics.worst(Diagnostics.inLine(diagnostics, line_start, ed.lineEnd(line_start))).?;
+            try out.writeAll(item.severity.code());
+            try drawText(out, firstLine(item.message), 0, cols);
+            try out.writeAll("\x1b[m");
+        } else try drawText(out, ed.message.items, 0, cols),
         .picker => {},
     }
-    try out.appendSlice(gpa, "\x1b[K");
+    try out.writeAll("\x1b[K");
 
     if (ed.completion) |*c| {
         const word_col = gutter + ed.column(c.word_start) -| ed.left + 1;
@@ -211,7 +211,7 @@ pub fn render(ed: *Editor, out: *std.ArrayList(u8), gpa: Allocator, rows: usize,
         cur_row, cur_col = try renderPicker(picker, out, gpa, rows, cols);
         bar = picker.insert;
     }
-    try out.print(gpa, "\x1b[{d};{d}H\x1b[{d} q\x1b[?25h", .{
+    try out.print("\x1b[{d};{d}H\x1b[{d} q\x1b[?25h", .{
         cur_row, cur_col, @as(u8, if (bar) 6 else 2),
     });
 }
@@ -220,9 +220,9 @@ fn firstLine(text: []const u8) []const u8 {
     return text[0 .. mem.findScalar(u8, text, '\n') orelse text.len];
 }
 
-fn underlines(diagnostics: Diagnostics, text: []const u8, start: usize, end: usize, buf: []Range) []const Range {
+fn underlines(diagnostics: []const Diagnostics.Item, text: []const u8, start: usize, end: usize, buf: []Range) []const Range {
     var len: usize = 0;
-    for (diagnostics.items) |item| {
+    for (diagnostics) |item| {
         if (item.start > end) break;
         if (len == buf.len) break;
         const item_end = if (item.end > item.start or item.start >= text.len)
@@ -236,22 +236,22 @@ fn underlines(diagnostics: Diagnostics, text: []const u8, start: usize, end: usi
     return buf[0..len];
 }
 
-fn drawMessage(out: *std.ArrayList(u8), gpa: Allocator, count: usize, item: Diagnostics.Item, col: usize, cols: usize) !bool {
+fn drawMessage(out: *Io.Writer, gpa: Allocator, count: usize, item: Diagnostics.Item, col: usize, cols: usize) !bool {
     if (col >= cols) return false;
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(gpa);
     try line.appendSlice(gpa, "    ");
     for (0..@min(count, 10)) |_| try line.appendSlice(gpa, " ■");
     try line.print(gpa, " {s}", .{firstLine(item.message)});
-    try out.appendSlice(gpa, item.severity.code());
-    try drawText(out, gpa, line.items, 0, cols - col);
-    try out.appendSlice(gpa, "\x1b[m");
+    try out.writeAll(item.severity.code());
+    try drawText(out, line.items, 0, cols - col);
+    try out.writeAll("\x1b[m");
     return textWidth(line.items) <= cols - col;
 }
 
 const Box = struct { row: usize, col: usize, height: usize, width: usize };
 
-fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize, cols: usize) !struct { usize, usize } {
+fn renderPicker(p: *Picker, out: *Io.Writer, gpa: Allocator, rows: usize, cols: usize) !struct { usize, usize } {
     const width = @min(@max(cols * 8 / 10, 20), cols);
     const height = @min(@max(rows * 9 / 10, 6), rows);
     const row = (rows - height) / 2 + 1;
@@ -269,23 +269,23 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     if (p.selected < p.scroll) p.scroll = p.selected;
     if (p.selected >= p.scroll + p.height) p.scroll = p.selected - p.height + 1;
 
-    try drawBox(out, gpa, list, "Results");
+    try drawBox(out, list, "Results");
     for (0..list.height -| 2) |line| {
-        try moveTo(out, gpa, list.row + 1 + line, list.col + 1);
+        try moveTo(out, list.row + 1 + line, list.col + 1);
         const index = p.scroll + (p.height - 1 - line);
         if (index >= p.matches.items.len) {
-            try out.appendNTimes(gpa, ' ', inner);
+            try out.splatByteAll(' ', inner);
             continue;
         }
         const item = p.matches.items[index].item;
         const is_selected = index == p.selected;
-        if (is_selected) try out.appendSlice(gpa, "\x1b[7m");
-        try drawPadded(out, gpa, if (is_selected) "> " else "  ", @min(inner, 2));
-        try drawItem(out, gpa, p, item, is_selected, inner -| 2);
-        if (is_selected) try out.appendSlice(gpa, "\x1b[m");
+        if (is_selected) try out.writeAll("\x1b[7m");
+        try drawPadded(out, if (is_selected) "> " else "  ", @min(inner, 2));
+        try drawItem(out, p, item, is_selected, inner -| 2);
+        if (is_selected) try out.writeAll("\x1b[m");
     }
 
-    try drawBox(out, gpa, prompt, switch (p.source) {
+    try drawBox(out, prompt, switch (p.source) {
         .files => "Git Files",
         .symbols => "LSP Document Symbols",
         .problems => "Document Diagnostics",
@@ -297,20 +297,20 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
     try line.print(gpa, "> {s}", .{p.query.items});
     const used = textWidth(line.items);
     const left = (used + 1) -| @max(inner, 1);
-    try moveTo(out, gpa, prompt.row + 1, prompt.col + 1);
-    try drawText(out, gpa, line.items, left, inner);
-    try out.appendNTimes(gpa, ' ', inner -| (used - left));
+    try moveTo(out, prompt.row + 1, prompt.col + 1);
+    try drawText(out, line.items, left, inner);
+    try out.splatByteAll(' ', inner -| (used - left));
     line.clearRetainingCapacity();
     const more = p.source == .grep and p.source.grep.truncated;
     try line.print(gpa, "{d} / {d}{s}", .{ p.matches.items.len, p.items.items.len, if (more) "+" else "" });
     if (used + 1 + line.items.len <= inner) {
-        try moveTo(out, gpa, prompt.row + 1, prompt.col + 1 + inner - line.items.len);
-        try out.print(gpa, "\x1b[2m{s}\x1b[m", .{line.items});
+        try moveTo(out, prompt.row + 1, prompt.col + 1 + inner - line.items.len);
+        try out.print("\x1b[2m{s}\x1b[m", .{line.items});
     }
 
     if (preview_width > 0) {
         const box: Box = .{ .row = row, .col = col + list.width, .height = height, .width = preview_width };
-        try drawBox(out, gpa, box, "Grep Preview");
+        try drawBox(out, box, "Grep Preview");
         p.preview_height = height -| 2;
         const preview = try p.preview();
         var lines = mem.splitScalar(u8, preview.text, '\n');
@@ -318,17 +318,17 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
         defer highlighter.deinit(gpa);
         for (0..p.preview_top) |_| try highlighter.skip(gpa, lines.next() orelse break);
         for (0..height -| 2) |i| {
-            try moveTo(out, gpa, row + 1 + i, box.col + 1);
+            try moveTo(out, row + 1 + i, box.col + 1);
             const text = lines.next() orelse "";
             const styles = try highlighter.run(gpa, text);
             if (preview.line == p.preview_top + i) {
-                try out.appendSlice(gpa, "\x1b[7m");
-                try drawPadded(out, gpa, text, preview_width - 2);
-                try out.appendSlice(gpa, "\x1b[m");
+                try out.writeAll("\x1b[7m");
+                try drawPadded(out, text, preview_width - 2);
+                try out.writeAll("\x1b[m");
                 continue;
             }
-            try drawStyled(out, gpa, text, styles, &.{}, 0, preview_width - 2);
-            try out.appendNTimes(gpa, ' ', (preview_width - 2) -| textWidth(text));
+            try drawStyled(out, text, styles, &.{}, 0, preview_width - 2);
+            try out.splatByteAll(' ', (preview_width - 2) -| textWidth(text));
         }
     }
     return .{ prompt.row + 1, prompt.col + 1 + used - left };
@@ -336,7 +336,7 @@ fn renderPicker(p: *Picker, out: *std.ArrayList(u8), gpa: Allocator, rows: usize
 
 fn renderCompletion(
     c: *Completion,
-    out: *std.ArrayList(u8),
+    out: *Io.Writer,
     gpa: Allocator,
     typed: []const u8,
     row: usize,
@@ -369,27 +369,27 @@ fn renderCompletion(
         .height = box_height,
         .width = inner + 2,
     };
-    try drawBox(out, gpa, box, "");
+    try drawBox(out, box, "");
     for (0..visible) |i| {
-        try moveTo(out, gpa, box.row + 1 + i, box.col + 1);
+        try moveTo(out, box.row + 1 + i, box.col + 1);
         if (i >= shown.len) {
-            try out.appendNTimes(gpa, ' ', inner);
+            try out.splatByteAll(' ', inner);
             continue;
         }
         const item = c.items[shown[i].item];
         const is_selected = c.scroll + i == c.selected;
-        if (is_selected) try out.appendSlice(gpa, "\x1b[7m");
+        if (is_selected) try out.writeAll("\x1b[7m");
         var buf: [64]usize = undefined;
         const positions = buf[0..if (typed.len <= buf.len) typed.len else 0];
         if (positions.len > 0) _ = try fzy.score(gpa, &c.scratch, typed, item.label, positions);
         const width = @min(label_width, inner);
-        try drawMatch(out, gpa, item.label, positions, width);
+        try drawMatch(out, item.label, positions, width);
         if (width < inner) {
-            try out.append(gpa, ' ');
-            if (!is_selected) try out.appendSlice(gpa, kindStyle(item.kind).code());
-            try drawPadded(out, gpa, item.kind, inner - width - 1);
+            try out.writeByte(' ');
+            if (!is_selected) try out.writeAll(kindStyle(item.kind).code());
+            try drawPadded(out, item.kind, inner - width - 1);
         }
-        try out.appendSlice(gpa, "\x1b[m");
+        try out.writeAll("\x1b[m");
     }
 }
 
@@ -406,21 +406,21 @@ fn kindStyle(kind: []const u8) syntax.Style {
     return styles.get(kind) orelse .none;
 }
 
-fn moveTo(out: *std.ArrayList(u8), gpa: Allocator, row: usize, col: usize) !void {
-    try out.print(gpa, "\x1b[{d};{d}H", .{ row, col });
+fn moveTo(out: *Io.Writer, row: usize, col: usize) !void {
+    try out.print("\x1b[{d};{d}H", .{ row, col });
 }
 
-fn drawPadded(out: *std.ArrayList(u8), gpa: Allocator, text: []const u8, width: usize) !void {
-    try drawText(out, gpa, text, 0, width);
-    try out.appendNTimes(gpa, ' ', width -| textWidth(text));
+fn drawPadded(out: *Io.Writer, text: []const u8, width: usize) !void {
+    try drawText(out, text, 0, width);
+    try out.splatByteAll(' ', width -| textWidth(text));
 }
 
-fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, is_selected: bool, width: usize) !void {
+fn drawItem(out: *Io.Writer, p: *Picker, index: usize, is_selected: bool, width: usize) !void {
     const item = p.items.items[index];
     var buf: [256]usize = undefined;
     const positions = try p.positions(item, &buf);
     switch (p.source) {
-        .files, .locations, .grep => return drawMatch(out, gpa, item, positions, width),
+        .files, .locations, .grep => return drawMatch(out, item, positions, width),
         .problems => |s| {
             const problem = s.list[index];
             var place: [64]u8 = undefined;
@@ -428,21 +428,21 @@ fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, i
                 problem.severity.sign(), problem.line + 1, problem.column + 1,
             });
             const place_width = @min(@max(text.len, 10), width);
-            if (!is_selected) try out.appendSlice(gpa, problem.severity.code());
-            try drawPadded(out, gpa, text, place_width);
-            if (!is_selected) try out.appendSlice(gpa, "\x1b[m");
+            if (!is_selected) try out.writeAll(problem.severity.code());
+            try drawPadded(out, text, place_width);
+            if (!is_selected) try out.writeAll("\x1b[m");
             if (place_width == width) return;
-            try out.appendSlice(gpa, "▏");
-            return drawMatch(out, gpa, item, positions, width - place_width - 1);
+            try out.writeAll("▏");
+            return drawMatch(out, item, positions, width - place_width - 1);
         },
         .symbols => {},
     }
 
     const name, const kind = Picker.splitSymbol(item);
     const name_width = @min(symbol_width, width);
-    try drawMatch(out, gpa, name, positions, name_width);
+    try drawMatch(out, name, positions, name_width);
     if (name_width == width) return;
-    try out.append(gpa, ' ');
+    try out.writeByte(' ');
     const style: syntax.Style = switch (std.meta.stringToEnum(symbols.Kind, kind).?) {
         .Constant => .constant,
         .Field => .member,
@@ -450,43 +450,43 @@ fn drawItem(out: *std.ArrayList(u8), gpa: Allocator, p: *Picker, index: usize, i
         .Variable, .EnumMember => .none,
     };
     var lower: [16]u8 = undefined;
-    if (!is_selected) try out.appendSlice(gpa, style.code());
-    try drawPadded(out, gpa, std.ascii.lowerString(&lower, kind), width - name_width - 1);
-    if (!is_selected) try out.appendSlice(gpa, syntax.Style.none.code());
+    if (!is_selected) try out.writeAll(style.code());
+    try drawPadded(out, std.ascii.lowerString(&lower, kind), width - name_width - 1);
+    if (!is_selected) try out.writeAll(syntax.Style.none.code());
 }
 
-fn drawMatch(out: *std.ArrayList(u8), gpa: Allocator, file: []const u8, positions: []const usize, width: usize) !void {
+fn drawMatch(out: *Io.Writer, file: []const u8, positions: []const usize, width: usize) !void {
     var i: usize = 0;
     var col: usize = 0;
     while (i < file.len) {
         const c = charAt(file[i..], 0);
         if (col + c.width > width) break;
         const hit = mem.findScalar(usize, positions, i) != null;
-        if (hit) try out.appendSlice(gpa, "\x1b[1;34m");
-        try drawText(out, gpa, file[i..][0..c.len], 0, c.width);
-        if (hit) try out.appendSlice(gpa, "\x1b[22;39m");
+        if (hit) try out.writeAll("\x1b[1;34m");
+        try drawText(out, file[i..][0..c.len], 0, c.width);
+        if (hit) try out.writeAll("\x1b[22;39m");
         i += c.len;
         col += c.width;
     }
-    try out.appendNTimes(gpa, ' ', width - col);
+    try out.splatByteAll(' ', width - col);
 }
 
-fn drawBox(out: *std.ArrayList(u8), gpa: Allocator, box: Box, title: []const u8) !void {
+fn drawBox(out: *Io.Writer, box: Box, title: []const u8) !void {
     const inner = box.width -| 2;
     for (0..box.height) |i| {
         const top = i == 0;
-        try moveTo(out, gpa, box.row + i, box.col);
+        try moveTo(out, box.row + i, box.col);
         if (!top and i != box.height - 1) {
-            try out.print(gpa, "│\x1b[{d}G│", .{box.col + box.width - 1});
+            try out.print("│\x1b[{d}G│", .{box.col + box.width - 1});
             continue;
         }
-        try out.appendSlice(gpa, if (top) "╭" else "╰");
-        for (0..inner) |_| try out.appendSlice(gpa, "─");
-        try out.appendSlice(gpa, if (top) "╮" else "╯");
+        try out.writeAll(if (top) "╭" else "╰");
+        try out.splatBytesAll("─", inner);
+        try out.writeAll(if (top) "╮" else "╯");
     }
     if (title.len == 0 or inner < title.len + 2) return;
-    try moveTo(out, gpa, box.row, box.col + 1 + (inner - title.len - 2) / 2);
-    try out.print(gpa, " {s} ", .{title});
+    try moveTo(out, box.row, box.col + 1 + (inner - title.len - 2) / 2);
+    try out.print(" {s} ", .{title});
 }
 
 test "picker fits any window size" {
@@ -495,20 +495,20 @@ test "picker fits any window size" {
     defer ed.deinit();
     ed.picker = try Picker.initTest("src/main.zig\x00日本語.txt\x00a\tb\x1b\x00");
     ed.mode = .picker;
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
     for (1..30) |rows| for ([_]usize{ 1, 2, 5, 19, 20, 21, 80, 119, 120, 200, 260 }) |cols| {
         out.clearRetainingCapacity();
-        try render(&ed, &out, gpa, rows, cols);
+        try render(&ed, &out.writer, gpa, rows, cols);
     };
     for ("a日") |k| try ed.feed(k);
-    try render(&ed, &out, gpa, 24, 80);
+    try render(&ed, &out.writer, gpa, 24, 80);
 
     ed.picker.?.deinit();
     ed.picker = try .initSymbols(gpa, std.testing.io, "const a = 1;\nfn b() void {}\ntest \"日本\" {}");
     for (1..30) |rows| for ([_]usize{ 1, 2, 20, 55, 65, 70, 119, 120, 260 }) |cols| {
         out.clearRetainingCapacity();
-        try render(&ed, &out, gpa, rows, cols);
+        try render(&ed, &out.writer, gpa, rows, cols);
     };
 }
 
@@ -517,8 +517,8 @@ test "completion menu fits any window size" {
     var ed: Editor = .init(gpa, std.testing.io);
     defer ed.deinit();
     try ed.text.appendSlice(gpa, "a\na\na\na\na\na\na\na\na\na\na\na\n");
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
     for (0..13) |line| {
         try ed.feed('G');
         for (0..line) |_| try ed.feed('k');
@@ -528,7 +528,7 @@ test "completion menu fits any window size" {
         try std.testing.expect(ed.completion != null);
         for (1..20) |rows| for ([_]usize{ 1, 2, 11, 12, 13, 20, 80 }) |cols| {
             out.clearRetainingCapacity();
-            try render(&ed, &out, gpa, rows, cols);
+            try render(&ed, &out.writer, gpa, rows, cols);
         };
         try ed.feed('\x1b');
     }
@@ -548,20 +548,20 @@ test "diagnostics are shown" {
     });
     ed.setDiagnostics(.init(arena, items));
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try render(&ed, &out, gpa, 8, 40);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try render(&ed, &out.writer, gpa, 8, 40);
     const red = comptime Diagnostics.Severity.code(.@"error");
     const yellow = comptime Diagnostics.Severity.code(.warning);
-    try std.testing.expect(mem.find(u8, out.items, red ++ "E \x1b[m  1 ab \x1b[m\x1b[4mcd\x1b[m" ++
+    try std.testing.expect(mem.find(u8, out.written(), red ++ "E \x1b[m  1 ab \x1b[m\x1b[4mcd\x1b[m" ++
         red ++ "     ■ bad\x1b[m\x1b[K") != null);
-    try std.testing.expect(mem.find(u8, out.items, yellow ++ "W \x1b[m\x1b[2m  1 \x1b[me\x1b[m\x1b[4mf\x1b[m\x1b[K") != null);
-    try std.testing.expect(mem.find(u8, out.items, "hm") == null);
+    try std.testing.expect(mem.find(u8, out.written(), yellow ++ "W \x1b[m\x1b[2m  1 \x1b[me\x1b[m\x1b[4mf\x1b[m\x1b[K") != null);
+    try std.testing.expect(mem.find(u8, out.written(), "hm") == null);
 
     for (0..5) |_| {
         for (1..9) |rows| for (1..45) |cols| {
             out.clearRetainingCapacity();
-            try render(&ed, &out, gpa, rows, cols);
+            try render(&ed, &out.writer, gpa, rows, cols);
         };
         try ed.feed('j');
     }
@@ -582,15 +582,15 @@ test "problems are listed" {
     ed.setDiagnostics(.init(arena, items));
     for (" d") |k| try ed.feed(k);
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
     for (1..12) |rows| for (1..150) |cols| {
         out.clearRetainingCapacity();
-        try render(&ed, &out, gpa, rows, cols);
+        try render(&ed, &out.writer, gpa, rows, cols);
     };
-    try std.testing.expect(mem.find(u8, out.items, "\x1b[7m> E    2: 2 ▏bad") != null);
+    try std.testing.expect(mem.find(u8, out.written(), "\x1b[7m> E    2: 2 ▏bad") != null);
     const yellow = comptime Diagnostics.Severity.code(.warning);
-    try std.testing.expect(mem.find(u8, out.items, "  " ++ yellow ++ "W    1: 4 \x1b[m▏odd") != null);
+    try std.testing.expect(mem.find(u8, out.written(), "  " ++ yellow ++ "W    1: 4 \x1b[m▏odd") != null);
 
     ed.setDiagnostics(.init(.init(gpa), &.{}));
     try ed.feed('\r');
@@ -611,10 +611,10 @@ test drawText {
         .{ "日本", 0, 3, "日 " },
     };
     for (cases) |case| {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(gpa);
-        try drawText(&out, gpa, case[0], case[1], case[2]);
-        try std.testing.expectEqualStrings(case[3], out.items);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        try drawText(&out.writer, case[0], case[1], case[2]);
+        try std.testing.expectEqualStrings(case[3], out.written());
     }
 }
 
@@ -625,19 +625,19 @@ test "relative line numbers" {
     try ed.text.appendSlice(gpa, "a\nb\nc\nd");
     for ("jj") |k| try ed.feed(k);
 
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try render(&ed, &out, gpa, 7, 20);
-    try std.testing.expect(mem.startsWith(u8, out.items, "\x1b[?25l\x1b[H" ++
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try render(&ed, &out.writer, gpa, 7, 20);
+    try std.testing.expect(mem.startsWith(u8, out.written(), "\x1b[?25l\x1b[H" ++
         "\x1b[2m  2 \x1b[ma\x1b[K\r\n" ++
         "\x1b[2m  1 \x1b[mb\x1b[K\r\n" ++
         "  3 c\x1b[K\r\n" ++
         "\x1b[2m  1 \x1b[md\x1b[K\r\n" ++
         "~\x1b[K\r\n"));
-    try std.testing.expect(mem.find(u8, out.items, "\x1b[3;5H") != null);
+    try std.testing.expect(mem.find(u8, out.written(), "\x1b[3;5H") != null);
 
     out.clearRetainingCapacity();
-    try render(&ed, &out, gpa, 7, 8);
-    try std.testing.expect(mem.startsWith(u8, out.items, "\x1b[?25l\x1b[Ha\x1b[K\r\n"));
-    try std.testing.expect(mem.find(u8, out.items, "\x1b[3;1H") != null);
+    try render(&ed, &out.writer, gpa, 7, 8);
+    try std.testing.expect(mem.startsWith(u8, out.written(), "\x1b[?25l\x1b[Ha\x1b[K\r\n"));
+    try std.testing.expect(mem.find(u8, out.written(), "\x1b[3;1H") != null);
 }

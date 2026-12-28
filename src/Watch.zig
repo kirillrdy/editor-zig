@@ -13,14 +13,21 @@ const linux = if (is_linux) std.os.linux else struct {};
 
 gpa: Allocator,
 io: Io,
-fd: posix.fd_t = -1,
-wd: posix.fd_t = -1,
-link_wd: posix.fd_t = -1,
+fd: ?posix.fd_t = null,
 watched_path: ?[]u8 = null,
-target_name: ?[]u8 = null,
-link_name: ?[]u8 = null,
+target: ?Entry = null,
+link: ?Entry = null,
 need_rewatch: bool = false,
 pending: bool = false,
+
+const Entry = struct {
+    wd: posix.fd_t,
+    name: []u8,
+
+    fn matches(entry: Entry, wd: posix.fd_t, name: []const u8) bool {
+        return entry.wd == wd and mem.eql(u8, entry.name, name);
+    }
+};
 
 pub fn init(gpa: Allocator, io: Io) Watch {
     return .{ .gpa = gpa, .io = io };
@@ -28,14 +35,16 @@ pub fn init(gpa: Allocator, io: Io) Watch {
 
 pub fn deinit(watch: *Watch) void {
     watch.clearWatches();
-    if (is_linux and watch.fd >= 0) _ = linux.close(watch.fd);
-    watch.fd = -1;
+    if (is_linux) if (watch.fd) |fd| {
+        _ = linux.close(fd);
+    };
+    watch.fd = null;
 }
 
 pub fn pollFd(watch: *const Watch) posix.pollfd {
     return .{
-        .fd = watch.fd,
-        .events = if (watch.fd >= 0) posix.POLL.IN else 0,
+        .fd = watch.fd orelse -1,
+        .events = posix.POLL.IN,
         .revents = 0,
     };
 }
@@ -65,16 +74,16 @@ pub fn update(watch: *Watch, ed: *Editor) !bool {
 }
 
 pub fn receive(watch: *Watch, ed: *Editor) !bool {
-    if (!is_linux or watch.fd < 0) return false;
+    if (!is_linux) return false;
+    const fd = watch.fd orelse return false;
 
     var should_check = false;
     var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
     while (true) {
-        const rc = linux.read(watch.fd, &buf, buf.len);
+        const rc = linux.read(fd, &buf, buf.len);
         switch (linux.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
-            .AGAIN => break,
             else => break,
         }
         if (rc == 0) break;
@@ -86,30 +95,24 @@ pub fn receive(watch: *Watch, ed: *Editor) !bool {
             if (offset + step > rc) break;
             offset += step;
 
-            if ((event.mask & (linux.IN.DELETE_SELF | linux.IN.MOVE_SELF | linux.IN.IGNORED)) != 0) {
-                if (event.wd == watch.wd) watch.wd = -1;
-                if (event.wd == watch.link_wd) watch.link_wd = -1;
+            if (event.mask & linux.IN.Q_OVERFLOW != 0) {
+                should_check = true;
+                continue;
+            }
+            if (event.mask & (linux.IN.DELETE_SELF | linux.IN.MOVE_SELF | linux.IN.IGNORED) != 0) {
+                if (!watch.holds(event.wd)) continue;
                 watch.need_rewatch = true;
                 should_check = true;
                 continue;
             }
-            if ((event.mask & linux.IN.Q_OVERFLOW) != 0) {
+            const name = event.getName() orelse continue;
+            if (watch.target) |target| if (target.matches(event.wd, name)) {
                 should_check = true;
-                continue;
-            }
-            if (event.getName()) |name| {
-                if (event.wd == watch.wd) {
-                    if (watch.target_name) |t| if (mem.eql(u8, name, t)) {
-                        should_check = true;
-                    };
-                }
-                if (event.wd == watch.link_wd) {
-                    if (watch.link_name) |l| if (mem.eql(u8, name, l)) {
-                        should_check = true;
-                        watch.need_rewatch = true;
-                    };
-                }
-            }
+            };
+            if (watch.link) |link| if (link.matches(event.wd, name)) {
+                should_check = true;
+                watch.need_rewatch = true;
+            };
         }
     }
 
@@ -122,12 +125,19 @@ pub fn receive(watch: *Watch, ed: *Editor) !bool {
     return ed.reloadIfChanged(true);
 }
 
+fn holds(watch: *const Watch, wd: posix.fd_t) bool {
+    for ([_]?Entry{ watch.target, watch.link }) |slot| {
+        if (slot) |entry| if (entry.wd == wd) return true;
+    }
+    return false;
+}
+
 fn rewatch(watch: *Watch, path: []const u8) !void {
     watch.clearWatches();
     watch.need_rewatch = false;
     watch.watched_path = try watch.gpa.dupe(u8, path);
 
-    if (watch.fd < 0) {
+    if (watch.fd == null) {
         const rc = linux.inotify_init1(linux.IN.NONBLOCK | linux.IN.CLOEXEC);
         if (linux.errno(rc) != .SUCCESS) return;
         watch.fd = @intCast(rc);
@@ -142,57 +152,38 @@ fn rewatch(watch: *Watch, path: []const u8) !void {
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
     const target = if (cwd.realPathFile(watch.io, path, &real_buf)) |n| real_buf[0..n] else |_| abs;
 
-    const target_dir = std.fs.path.dirname(target) orelse "/";
-    const target_base = std.fs.path.basename(target);
-    if (target_base.len > 0) {
-        watch.wd = try watch.addWatch(target_dir);
-        if (watch.wd >= 0) watch.target_name = try watch.gpa.dupe(u8, target_base);
-    }
-
-    if (!mem.eql(u8, target, abs)) {
-        const link_dir = std.fs.path.dirname(abs) orelse "/";
-        const link_base = std.fs.path.basename(abs);
-        if (link_base.len > 0) {
-            if (mem.eql(u8, link_dir, target_dir)) {
-                watch.link_wd = watch.wd;
-                watch.link_name = try watch.gpa.dupe(u8, link_base);
-            } else {
-                watch.link_wd = try watch.addWatch(link_dir);
-                if (watch.link_wd >= 0) watch.link_name = try watch.gpa.dupe(u8, link_base);
-            }
-        }
-    }
+    watch.target = try watch.addWatch(target);
+    if (!mem.eql(u8, target, abs)) watch.link = try watch.addWatch(abs);
 }
 
-fn addWatch(watch: *Watch, dir: []const u8) !posix.fd_t {
-    const dir_z = try mem.concatWithSentinel(watch.gpa, u8, &.{dir}, 0);
-    defer watch.gpa.free(dir_z);
+fn addWatch(watch: *Watch, path: []const u8) !?Entry {
+    const name = std.fs.path.basename(path);
+    if (name.len == 0) return null;
+    const dir = try watch.gpa.dupeSentinel(u8, std.fs.path.dirname(path) orelse "/", 0);
+    defer watch.gpa.free(dir);
+    const owned = try watch.gpa.dupe(u8, name);
     const mask = linux.IN.CLOSE_WRITE | linux.IN.MOVED_TO | linux.IN.DELETE_SELF | linux.IN.MOVE_SELF;
-    const rc = linux.inotify_add_watch(watch.fd, dir_z.ptr, mask);
-    return if (linux.errno(rc) == .SUCCESS) @intCast(rc) else -1;
+    const rc = linux.inotify_add_watch(watch.fd.?, dir.ptr, mask);
+    if (linux.errno(rc) != .SUCCESS) {
+        watch.gpa.free(owned);
+        return null;
+    }
+    return .{ .wd = @intCast(rc), .name = owned };
 }
 
 fn clearWatches(watch: *Watch) void {
-    if (is_linux and watch.fd >= 0) {
-        if (watch.link_wd >= 0 and watch.link_wd != watch.wd) {
-            _ = linux.inotify_rm_watch(watch.fd, watch.link_wd);
-        }
-        if (watch.wd >= 0) {
-            _ = linux.inotify_rm_watch(watch.fd, watch.wd);
-        }
+    for ([_]*?Entry{ &watch.target, &watch.link }) |slot| {
+        const entry = slot.* orelse continue;
+        if (is_linux) _ = linux.inotify_rm_watch(watch.fd.?, entry.wd);
+        watch.gpa.free(entry.name);
+        slot.* = null;
     }
-    watch.wd = -1;
-    watch.link_wd = -1;
     if (watch.watched_path) |p| watch.gpa.free(p);
     watch.watched_path = null;
-    if (watch.target_name) |n| watch.gpa.free(n);
-    watch.target_name = null;
-    if (watch.link_name) |n| watch.gpa.free(n);
-    watch.link_name = null;
 }
 
 test "watches external writes and atomic renames" {
-    if (!is_linux) return;
+    if (!is_linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -253,4 +244,28 @@ test "watches external writes and atomic renames" {
     try tmp.dir.writeFile(io, .{ .sub_path = "new.txt", .data = "created\n" });
     try std.testing.expect(try watch.receive(&ed));
     try std.testing.expectEqualStrings("created", ed.text.items);
+}
+
+test "settles after switching files" {
+    if (!is_linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var ed: Editor = .init(gpa, io);
+    defer ed.deinit();
+    var watch: Watch = .init(gpa, io);
+    defer watch.deinit();
+    for ([_][]const u8{ "a", "b" }) |name| {
+        const path = try std.fs.path.join(gpa, &.{ dir, name });
+        defer gpa.free(path);
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "x\n" });
+        try ed.open(path);
+        _ = try watch.update(&ed);
+    }
+    _ = try watch.receive(&ed);
+    try std.testing.expect(!watch.need_rewatch);
 }

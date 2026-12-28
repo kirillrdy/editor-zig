@@ -10,56 +10,91 @@ const Editor = @import("Editor.zig");
 const Picker = @import("Picker.zig");
 const Completion = @import("Completion.zig");
 const Diagnostics = @import("Diagnostics.zig");
+const pipe = @import("pipe.zig");
 
 const max_message = 256 * 1024 * 1024;
+pub const poll_count = 2;
 
 gpa: Allocator,
 io: Io,
-failed: [servers.len]bool = @splat(false),
-
-server: ?usize = null,
-child: std.process.Child = undefined,
-ready: bool = false,
-utf8: bool = false,
-implementations: bool = false,
-saves: bool = false,
-triggers: std.ArrayList(u8) = .empty,
-incoming: std.ArrayList(u8) = .empty,
-outgoing: std.ArrayList(u8) = .empty,
+failed: std.EnumSet(Server) = .empty,
+running: ?Running = null,
 next_id: i64 = 1,
 
 document: ?Document = null,
 completion_request: ?Request = null,
 lookup_request: ?Request = null,
 
-const Server = struct {
-    argv: []const []const u8,
-    markers: []const []const u8,
+const Running = struct {
+    server: Server,
+    child: std.process.Child,
+    ready: bool = false,
+    encoding: Encoding = .utf16,
+    implementations: bool = false,
+    saves: bool = false,
+    triggers: std.ArrayList(u8) = .empty,
+    incoming: std.ArrayList(u8) = .empty,
+    outgoing: std.ArrayList(u8) = .empty,
+
+    fn deinit(running: *Running, gpa: Allocator, io: Io) void {
+        running.child.kill(io);
+        running.triggers.deinit(gpa);
+        running.incoming.deinit(gpa);
+        running.outgoing.deinit(gpa);
+    }
+
+    fn notify(running: *Running, gpa: Allocator, method: []const u8, params: anytype) !void {
+        try running.send(gpa, .{ .jsonrpc = "2.0", .method = method, .params = params });
+    }
+
+    fn send(running: *Running, gpa: Allocator, message: anytype) !void {
+        const body = try std.json.Stringify.valueAlloc(gpa, message, .{ .emit_null_optional_fields = false });
+        defer gpa.free(body);
+        try running.outgoing.print(gpa, "Content-Length: {d}\r\n\r\n", .{body.len});
+        try running.outgoing.appendSlice(gpa, body);
+    }
 };
 
-const servers = [_]Server{
-    .{ .argv = &.{"zls"}, .markers = &.{ "zls.json", "build.zig", ".git" } },
-    .{ .argv = &.{"nil"}, .markers = &.{ "flake.nix", ".git" } },
-    .{ .argv = &.{"gopls"}, .markers = &.{ "go.work", "go.mod", ".git" } },
-    .{ .argv = &.{"lua-language-server"}, .markers = &.{ ".luarc.json", ".git" } },
-    .{
-        .argv = &.{ "typescript-language-server", "--stdio" },
-        .markers = &.{ "tsconfig.json", "package.json", ".git" },
-    },
+const Server = enum {
+    zls,
+    nil,
+    gopls,
+    lua,
+    typescript,
+
+    fn argv(server: Server) []const []const u8 {
+        return switch (server) {
+            .zls => &.{"zls"},
+            .nil => &.{"nil"},
+            .gopls => &.{"gopls"},
+            .lua => &.{"lua-language-server"},
+            .typescript => &.{ "typescript-language-server", "--stdio" },
+        };
+    }
+
+    fn markers(server: Server) []const []const u8 {
+        return switch (server) {
+            .zls => &.{ "zls.json", "build.zig", ".git" },
+            .nil => &.{ "flake.nix", ".git" },
+            .gopls => &.{ "go.work", "go.mod", ".git" },
+            .lua => &.{ ".luarc.json", ".git" },
+            .typescript => &.{ "tsconfig.json", "package.json", ".git" },
+        };
+    }
 };
 
-const Language = struct { extension: []const u8, id: []const u8, server: usize };
+const Language = struct { extension: []const u8, id: []const u8, server: Server };
 
 const languages = [_]Language{
-    .{ .extension = ".zig", .id = "zig", .server = 0 },
-    .{ .extension = ".zon", .id = "zig", .server = 0 },
-    .{ .extension = ".nix", .id = "nix", .server = 1 },
-    .{ .extension = ".go", .id = "go", .server = 2 },
-    .{ .extension = ".lua", .id = "lua", .server = 3 },
-    .{ .extension = ".ts", .id = "typescript", .server = 4 },
-    .{ .extension = ".tsx", .id = "typescriptreact", .server = 4 },
-    .{ .extension = ".js", .id = "javascript", .server = 4 },
-    .{ .extension = ".jsx", .id = "javascriptreact", .server = 4 },
+    .{ .extension = ".zig", .id = "zig", .server = .zls },
+    .{ .extension = ".zon", .id = "zig", .server = .zls },
+    .{ .extension = ".nix", .id = "nix", .server = .nil },
+    .{ .extension = ".go", .id = "go", .server = .gopls },
+    .{ .extension = ".lua", .id = "lua", .server = .lua },
+    .{ .extension = ".ts", .id = "typescript", .server = .typescript },
+    .{ .extension = ".tsx", .id = "typescriptreact", .server = .typescript },
+    .{ .extension = ".js", .id = "javascript", .server = .typescript },
+    .{ .extension = ".jsx", .id = "javascriptreact", .server = .typescript },
 };
 
 const Document = struct {
@@ -85,9 +120,6 @@ pub fn init(gpa: Allocator, io: Io) Lsp {
 pub fn deinit(lsp: *Lsp) void {
     lsp.stop();
     lsp.freeDocument();
-    lsp.triggers.deinit(lsp.gpa);
-    lsp.incoming.deinit(lsp.gpa);
-    lsp.outgoing.deinit(lsp.gpa);
 }
 
 fn freeDocument(lsp: *Lsp) void {
@@ -114,11 +146,12 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         return;
     };
     if (ed.lookup_wanted) |lookup| try ed.say("Looking for the {t}...", .{lookup});
-    if (!lsp.ready) return;
+    const running = if (lsp.running) |*r| r else return;
+    if (!running.ready) return;
     if (!doc.opened) {
         const text = try lsp.documentText(ed);
         defer lsp.gpa.free(text);
-        try lsp.notify("textDocument/didOpen", .{ .textDocument = .{
+        try running.notify(lsp.gpa, "textDocument/didOpen", .{ .textDocument = .{
             .uri = doc.uri,
             .languageId = language.id,
             .version = doc.version,
@@ -127,26 +160,26 @@ fn follow(lsp: *Lsp, ed: *Editor) !void {
         doc.opened = true;
         doc.synced = ed.edit_count;
         doc.saved = ed.save_count;
-        ed.completion_triggers = lsp.triggers.items;
+        ed.completion_triggers = running.triggers.items;
     }
-    if (ed.mode != .insert) try lsp.syncText(ed);
+    if (ed.mode != .insert) try lsp.syncText(ed, running);
     if (doc.saved != ed.save_count) {
         doc.saved = ed.save_count;
-        if (lsp.saves) try lsp.notify("textDocument/didSave", .{ .textDocument = .{ .uri = doc.uri } });
+        if (running.saves) try running.notify(lsp.gpa, "textDocument/didSave", .{ .textDocument = .{ .uri = doc.uri } });
     }
     if (ed.completion_wanted) {
         ed.completion_wanted = false;
-        lsp.completion_request = try lsp.ask(ed, "textDocument/completion", null);
+        lsp.completion_request = try lsp.ask(ed, running, "textDocument/completion", null);
     }
-    if (ed.lookup_wanted == .implementation and !lsp.implementations) {
+    if (ed.lookup_wanted == .implementation and !running.implementations) {
         ed.lookup_wanted = null;
-        try ed.say("{s} cannot find implementations", .{servers[lsp.server.?].argv[0]});
+        try ed.say("{s} cannot find implementations", .{running.server.argv()[0]});
     }
     if (ed.lookup_wanted) |lookup| {
         if (lsp.lookup_request == null) lsp.lookup_request = switch (lookup) {
-            .definition => try lsp.ask(ed, "textDocument/definition", null),
-            .references => try lsp.ask(ed, "textDocument/references", .{ .includeDeclaration = true }),
-            .implementation => try lsp.ask(ed, "textDocument/implementation", null),
+            .definition => try lsp.ask(ed, running, "textDocument/definition", null),
+            .references => try lsp.ask(ed, running, "textDocument/references", .{ .includeDeclaration = true }),
+            .implementation => try lsp.ask(ed, running, "textDocument/implementation", null),
         };
     } else lsp.lookup_request = null;
 }
@@ -156,15 +189,15 @@ fn switchTo(lsp: *Lsp, ed: *Editor, path: []const u8) !void {
     ed.completion_triggers = "";
     lsp.completion_request = null;
     lsp.lookup_request = null;
-    if (lsp.document) |doc| if (doc.opened)
-        try lsp.notify("textDocument/didClose", .{ .textDocument = .{ .uri = doc.uri } });
+    if (lsp.document) |doc| if (lsp.running) |*running| if (doc.opened)
+        try running.notify(lsp.gpa, "textDocument/didClose", .{ .textDocument = .{ .uri = doc.uri } });
     lsp.freeDocument();
     lsp.document = .{ .path = try gpa.dupe(u8, path) };
 
     const language = for (languages) |l| {
         if (mem.endsWith(u8, path, l.extension)) break l;
     } else return lsp.stop();
-    if (lsp.failed[language.server]) return lsp.stop();
+    if (lsp.failed.contains(language.server)) return lsp.stop();
 
     const cwd = std.process.currentPathAlloc(lsp.io, gpa) catch return lsp.stop();
     defer gpa.free(cwd);
@@ -172,24 +205,24 @@ fn switchTo(lsp: *Lsp, ed: *Editor, path: []const u8) !void {
     defer gpa.free(full);
     lsp.document.?.uri = try fileUri(gpa, full);
 
-    if (lsp.server != language.server) {
+    if (lsp.running == null or lsp.running.?.server != language.server) {
         lsp.stop();
         lsp.launch(language.server, lsp.findRoot(language.server, full)) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            lsp.failed[language.server] = true;
-            try ed.say("No completion: cannot run {s}", .{servers[language.server].argv[0]});
+            lsp.failed.insert(language.server);
+            try ed.say("No completion: cannot run {s}", .{language.server.argv()[0]});
             return;
         };
     }
     lsp.document.?.language = language;
 }
 
-fn findRoot(lsp: *Lsp, server: usize, path: []const u8) []const u8 {
+fn findRoot(lsp: *Lsp, server: Server, path: []const u8) []const u8 {
     const parent = std.fs.path.dirname(path) orelse "/";
     var dir = parent;
     while (true) {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        for (servers[server].markers) |marker| {
+        for (server.markers()) |marker| {
             const file = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, marker }) catch continue;
             Io.Dir.cwd().access(lsp.io, file, .{}) catch continue;
             return dir;
@@ -213,14 +246,14 @@ fn documentText(lsp: *Lsp, ed: *const Editor) ![]u8 {
     return text;
 }
 
-fn syncText(lsp: *Lsp, ed: *Editor) !void {
+fn syncText(lsp: *Lsp, ed: *Editor, running: *Running) !void {
     const doc = &lsp.document.?;
     if (doc.synced == ed.edit_count) return;
     doc.version += 1;
     doc.synced = ed.edit_count;
     const text = try lsp.documentText(ed);
     defer lsp.gpa.free(text);
-    try lsp.notify("textDocument/didChange", .{
+    try running.notify(lsp.gpa, "textDocument/didChange", .{
         .textDocument = .{ .uri = doc.uri, .version = doc.version },
         .contentChanges = .{.{ .text = text }},
     });
@@ -228,17 +261,17 @@ fn syncText(lsp: *Lsp, ed: *Editor) !void {
 
 const ReferenceContext = struct { includeDeclaration: bool };
 
-fn ask(lsp: *Lsp, ed: *Editor, method: []const u8, context: ?ReferenceContext) !Request {
-    try lsp.syncText(ed);
+fn ask(lsp: *Lsp, ed: *Editor, running: *Running, method: []const u8, context: ?ReferenceContext) !Request {
+    try lsp.syncText(ed, running);
     const doc = &lsp.document.?;
     const start = ed.lineStart(ed.cursor);
     const request: Request = .{
         .id = lsp.next_id,
         .line = mem.countScalar(u8, ed.text.items[0..start], '\n'),
-        .character = lsp.units(ed.text.items[start..ed.cursor]),
+        .character = running.encoding.units(ed.text.items[start..ed.cursor]),
     };
     lsp.next_id += 1;
-    try lsp.send(.{
+    try running.send(lsp.gpa, .{
         .jsonrpc = "2.0",
         .id = request.id,
         .method = method,
@@ -251,23 +284,23 @@ fn ask(lsp: *Lsp, ed: *Editor, method: []const u8, context: ?ReferenceContext) !
     return request;
 }
 
-fn launch(lsp: *Lsp, server: usize, root: []const u8) !void {
+fn launch(lsp: *Lsp, server: Server, root: []const u8) !void {
     const gpa = lsp.gpa;
-    lsp.child = try std.process.spawn(lsp.io, .{
-        .argv = servers[server].argv,
+    const child = try std.process.spawn(lsp.io, .{
+        .argv = server.argv(),
         .cwd = .{ .path = root },
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .ignore,
     });
-    lsp.server = server;
+    lsp.running = .{ .server = server, .child = child };
     errdefer lsp.stop();
-    try setNonBlocking(lsp.child.stdin.?.handle);
-    try setNonBlocking(lsp.child.stdout.?.handle);
+    try pipe.setNonBlocking(child.stdin.?.handle);
+    try pipe.setNonBlocking(child.stdout.?.handle);
 
     const uri = try fileUri(gpa, root);
     defer gpa.free(uri);
-    try lsp.send(.{
+    try lsp.running.?.send(gpa, .{
         .jsonrpc = "2.0",
         .id = 0,
         .method = "initialize",
@@ -292,94 +325,63 @@ fn launch(lsp: *Lsp, server: usize, root: []const u8) !void {
 }
 
 fn stop(lsp: *Lsp) void {
-    if (lsp.server == null) return;
-    lsp.child.kill(lsp.io);
-    lsp.server = null;
-    lsp.ready = false;
+    const running = if (lsp.running) |*r| r else return;
+    running.deinit(lsp.gpa, lsp.io);
+    lsp.running = null;
     lsp.completion_request = null;
     lsp.lookup_request = null;
-    lsp.incoming.clearRetainingCapacity();
-    lsp.outgoing.clearRetainingCapacity();
-    lsp.triggers.clearRetainingCapacity();
 }
 
 fn fail(lsp: *Lsp, ed: *Editor) !void {
-    const server = lsp.server orelse return;
-    lsp.failed[server] = true;
+    const server = (lsp.running orelse return).server;
+    lsp.failed.insert(server);
+    ed.completion_triggers = "";
     lsp.stop();
     if (lsp.document) |*doc| doc.language = null;
-    ed.completion_triggers = "";
     ed.clearDiagnostics();
-    try ed.say("{s} stopped: no more completion", .{servers[server].argv[0]});
+    try ed.say("{s} stopped: no more completion", .{server.argv()[0]});
 }
 
-pub fn setNonBlocking(fd: posix.fd_t) !void {
-    const flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
-    if (posix.errno(flags) != .SUCCESS) return error.Unexpected;
-    const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
-    const rc = posix.system.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(flags)) | nonblock);
-    if (posix.errno(rc) != .SUCCESS) return error.Unexpected;
-}
-
-pub fn pollFds(lsp: *const Lsp) [2]posix.pollfd {
-    const running = lsp.server != null;
-    return .{
-        .{
-            .fd = if (running) lsp.child.stdout.?.handle else -1,
-            .events = posix.POLL.IN,
-            .revents = 0,
-        },
-        .{
-            .fd = if (running and lsp.outgoing.items.len > 0) lsp.child.stdin.?.handle else -1,
-            .events = posix.POLL.OUT,
-            .revents = 0,
-        },
+pub fn pollFds(lsp: *const Lsp) [poll_count]posix.pollfd {
+    var fds: [poll_count]posix.pollfd = .{
+        .{ .fd = -1, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = -1, .events = posix.POLL.OUT, .revents = 0 },
     };
-}
-
-fn notify(lsp: *Lsp, method: []const u8, params: anytype) !void {
-    try lsp.send(.{ .jsonrpc = "2.0", .method = method, .params = params });
-}
-
-fn send(lsp: *Lsp, message: anytype) !void {
-    const body = try std.json.Stringify.valueAlloc(lsp.gpa, message, .{ .emit_null_optional_fields = false });
-    defer lsp.gpa.free(body);
-    try lsp.outgoing.print(lsp.gpa, "Content-Length: {d}\r\n\r\n", .{body.len});
-    try lsp.outgoing.appendSlice(lsp.gpa, body);
+    const running = lsp.running orelse return fds;
+    fds[0].fd = running.child.stdout.?.handle;
+    if (running.outgoing.items.len > 0) fds[1].fd = running.child.stdin.?.handle;
+    return fds;
 }
 
 fn flush(lsp: *Lsp, ed: *Editor) !void {
+    const running = if (lsp.running) |*r| r else return;
     var done: usize = 0;
-    while (lsp.server != null and done < lsp.outgoing.items.len) {
-        const rest = lsp.outgoing.items[done..];
-        done += lsp.child.stdin.?.writeStreaming(lsp.io, &.{}, &.{rest}, 1) catch |err| switch (err) {
+    while (done < running.outgoing.items.len) {
+        const rest = running.outgoing.items[done..];
+        done += running.child.stdin.?.writeStreaming(lsp.io, &.{}, &.{rest}, 1) catch |err| switch (err) {
             error.WouldBlock => break,
             else => return lsp.fail(ed),
         };
     }
-    try lsp.outgoing.replaceRange(lsp.gpa, 0, done, "");
+    try running.outgoing.replaceRange(lsp.gpa, 0, done, "");
 }
 
 pub fn receive(lsp: *Lsp, ed: *Editor) !void {
-    while (lsp.server != null) {
-        const space = try lsp.incoming.addManyAsSlice(lsp.gpa, 64 * 1024);
-        const result = lsp.child.stdout.?.readStreaming(lsp.io, &.{space});
-        const n = result catch 0;
-        lsp.incoming.shrinkRetainingCapacity(lsp.incoming.items.len - space.len + n);
-        if (result) |_| {} else |err| {
-            if (err != error.WouldBlock) return lsp.fail(ed);
-            break;
-        }
-    }
+    const running = if (lsp.running) |*r| r else return;
+    while (true) switch (try pipe.read(lsp.gpa, lsp.io, running.child.stdout.?, &running.incoming)) {
+        .data => {},
+        .would_block => break,
+        .closed => return lsp.fail(ed),
+    };
 
     var used: usize = 0;
-    while (lsp.server != null) {
-        const next = nextMessage(lsp.incoming.items[used..]) catch return lsp.fail(ed);
+    while (true) {
+        const next = nextMessage(running.incoming.items[used..]) catch return lsp.fail(ed);
         const message = next orelse break;
-        try lsp.handle(ed, message.body);
+        try lsp.handle(ed, running, message.body);
         used += message.len;
     }
-    if (lsp.server != null) try lsp.incoming.replaceRange(lsp.gpa, 0, used, "");
+    try running.incoming.replaceRange(lsp.gpa, 0, used, "");
 }
 
 const Message = struct { body: []const u8, len: usize };
@@ -401,7 +403,7 @@ fn nextMessage(data: []const u8) !?Message {
     return .{ .body = data[start_of_body..][0..len], .len = start_of_body + len };
 }
 
-fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
+fn handle(lsp: *Lsp, ed: *Editor, running: *Running, body: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(lsp.gpa);
     var keep_arena = false;
     defer if (!keep_arena) arena.deinit();
@@ -415,35 +417,41 @@ fn handle(lsp: *Lsp, ed: *Editor, body: []const u8) !void {
     const id = get(message, "id") orelse {
         const method = string(message, "method") orelse return;
         if (!mem.eql(u8, method, "textDocument/publishDiagnostics")) return;
-        const diagnostics = try lsp.parseDiagnostics(ed, get(message, "params") orelse return, &arena);
+        const diagnostics = try lsp.parseDiagnostics(ed, running.encoding, get(message, "params") orelse return, &arena);
         if (diagnostics) |d| {
             keep_arena = true;
             ed.setDiagnostics(d);
         }
         return;
     };
-    if (string(message, "method")) |method| return lsp.answer(id, method, message);
+    if (string(message, "method")) |method| return lsp.answer(running, id, method, message);
     if (id != .integer) return;
     const result = get(message, "result") orelse .null;
 
-    if (id.integer == 0) return lsp.initialized(result);
+    if (id.integer == 0) return lsp.initialized(running, result);
     if (lsp.lookup_request) |request| if (request.id == id.integer) {
         lsp.lookup_request = null;
         const lookup = ed.lookup_wanted orelse return;
         ed.lookup_wanted = null;
         ed.message.clearRetainingCapacity();
-        keep_arena = try lsp.finishLookup(ed, lookup, result, &arena);
+        keep_arena = try lsp.finishLookup(ed, running.encoding, lookup, result, &arena);
         return;
     };
     const request = lsp.completion_request orelse return;
     if (request.id != id.integer) return;
     lsp.completion_request = null;
-    const completion = try lsp.parseCompletion(ed, request, result, &arena);
+    const completion = try parseCompletion(ed, running.encoding, request, result, &arena);
     keep_arena = true;
     try ed.showCompletion(completion);
 }
 
-fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.ArenaAllocator) !?Diagnostics {
+fn parseDiagnostics(
+    lsp: *Lsp,
+    ed: *Editor,
+    encoding: Encoding,
+    params: Value,
+    arena: *std.heap.ArenaAllocator,
+) !?Diagnostics {
     const doc = lsp.document orelse return null;
     if (!doc.opened or doc.synced != ed.edit_count) return null;
     if (get(params, "version")) |version| {
@@ -459,8 +467,8 @@ fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.Aren
     var items: std.ArrayList(Diagnostics.Item) = try .initCapacity(arena.allocator(), source.len);
     for (source) |value| {
         const range = get(value, "range") orelse continue;
-        const start = lsp.offset(text, starts, position(get(range, "start")) orelse continue);
-        const end = lsp.offset(text, starts, position(get(range, "end")) orelse continue);
+        const start = encoding.offset(text, starts, position(get(range, "start")) orelse continue);
+        const end = encoding.offset(text, starts, position(get(range, "end")) orelse continue);
         const severity: Diagnostics.Severity = switch (get(value, "severity") orelse .null) {
             .integer => |n| switch (n) {
                 2 => .warning,
@@ -483,6 +491,7 @@ fn parseDiagnostics(lsp: *Lsp, ed: *Editor, params: Value, arena: *std.heap.Aren
 fn finishLookup(
     lsp: *Lsp,
     ed: *Editor,
+    encoding: Encoding,
     lookup: Editor.Lookup,
     result: Value,
     arena: *std.heap.ArenaAllocator,
@@ -519,7 +528,7 @@ fn finishLookup(
         var text: []const u8 = "";
         if (at.line < file.starts.len) {
             const start = file.starts[at.line];
-            location.offset = lsp.offset(file.text, file.starts, at) - start;
+            location.offset = encoding.offset(file.text, file.starts, at) - start;
             text = file.text[start .. mem.findScalarPos(u8, file.text, start, '\n') orelse file.text.len];
         }
         try locations.append(a, location);
@@ -555,36 +564,36 @@ fn readFile(lsp: *Lsp, arena: Allocator, path: []const u8) !File {
     return .{ .text = text, .starts = try lineStarts(arena, text) };
 }
 
-fn answer(lsp: *Lsp, id: Value, method: []const u8, message: Value) !void {
+fn answer(lsp: *Lsp, running: *Running, id: Value, method: []const u8, message: Value) !void {
     if (mem.eql(u8, method, "workspace/configuration")) {
         const params = get(message, "params") orelse .null;
         const count = array(get(params, "items")).len;
         const settings = try lsp.gpa.alloc(?bool, count);
         defer lsp.gpa.free(settings);
         @memset(settings, null);
-        return lsp.send(.{ .jsonrpc = "2.0", .id = id, .result = settings });
+        return running.send(lsp.gpa, .{ .jsonrpc = "2.0", .id = id, .result = settings });
     }
-    try lsp.send(.{ .jsonrpc = "2.0", .id = id, .result = null });
+    try running.send(lsp.gpa, .{ .jsonrpc = "2.0", .id = id, .result = null });
 }
 
-fn initialized(lsp: *Lsp, result: Value) !void {
+fn initialized(lsp: *Lsp, running: *Running, result: Value) !void {
     const capabilities = get(result, "capabilities") orelse .null;
     const encoding = string(capabilities, "positionEncoding") orelse "utf-16";
-    lsp.utf8 = mem.eql(u8, encoding, "utf-8");
-    lsp.implementations = switch (get(capabilities, "implementationProvider") orelse .null) {
+    running.encoding = if (mem.eql(u8, encoding, "utf-8")) .utf8 else .utf16;
+    running.implementations = switch (get(capabilities, "implementationProvider") orelse .null) {
         .bool => |b| b,
         .object => true,
         else => false,
     };
-    lsp.saves = wantsSaves(capabilities);
+    running.saves = wantsSaves(capabilities);
     const provider = get(capabilities, "completionProvider") orelse .null;
-    lsp.triggers.clearRetainingCapacity();
+    running.triggers.clearRetainingCapacity();
     for (array(get(provider, "triggerCharacters"))) |trigger| {
         if (trigger == .string and trigger.string.len == 1 and trigger.string[0] > ' ')
-            try lsp.triggers.append(lsp.gpa, trigger.string[0]);
+            try running.triggers.append(lsp.gpa, trigger.string[0]);
     }
-    try lsp.notify("initialized", struct {}{});
-    lsp.ready = true;
+    try running.notify(lsp.gpa, "initialized", struct {}{});
+    running.ready = true;
 }
 
 fn wantsSaves(capabilities: Value) bool {
@@ -598,8 +607,8 @@ fn wantsSaves(capabilities: Value) bool {
 }
 
 fn parseCompletion(
-    lsp: *Lsp,
     ed: *Editor,
+    encoding: Encoding,
     request: Request,
     result: Value,
     arena: *std.heap.ArenaAllocator,
@@ -632,8 +641,8 @@ fn parseCompletion(
             const to = position(get(range, "end")) orelse continue;
             if (from.line != request.line or to.line != request.line) continue;
             item.insert = string(edit, "newText") orelse continue;
-            item.start = line_start + lsp.bytes(text[line_start..ed.cursor], from.character);
-            item.after = lsp.bytes(text[ed.cursor..ed.lineEnd(ed.cursor)], to.character -| request.character);
+            item.start = line_start + encoding.bytes(text[line_start..ed.cursor], from.character);
+            item.after = encoding.bytes(text[ed.cursor..ed.lineEnd(ed.cursor)], to.character -| request.character);
         }
         items.appendAssumeCapacity(item);
     }
@@ -700,30 +709,42 @@ fn position(value: ?Value) ?Position {
     };
 }
 
-fn utf16Units(byte: u8) usize {
-    return switch (byte) {
-        0x80...0xbf => 0,
-        0xf0...0xff => 2,
-        else => 1,
-    };
-}
+const Encoding = enum {
+    utf8,
+    utf16,
 
-fn units(lsp: *const Lsp, text: []const u8) usize {
-    if (lsp.utf8) return text.len;
-    var count: usize = 0;
-    for (text) |byte| count += utf16Units(byte);
-    return count;
-}
-
-fn bytes(lsp: *const Lsp, text: []const u8, count: usize) usize {
-    if (lsp.utf8) return @min(count, text.len);
-    var seen: usize = 0;
-    for (text, 0..) |byte, i| {
-        if (seen >= count and utf16Units(byte) > 0) return i;
-        seen += utf16Units(byte);
+    fn units(encoding: Encoding, text: []const u8) usize {
+        if (encoding == .utf8) return text.len;
+        var count: usize = 0;
+        for (text) |byte| count += utf16Units(byte);
+        return count;
     }
-    return text.len;
-}
+
+    fn bytes(encoding: Encoding, text: []const u8, count: usize) usize {
+        if (encoding == .utf8) return @min(count, text.len);
+        var seen: usize = 0;
+        for (text, 0..) |byte, i| {
+            if (seen >= count and utf16Units(byte) > 0) return i;
+            seen += utf16Units(byte);
+        }
+        return text.len;
+    }
+
+    fn offset(encoding: Encoding, text: []const u8, starts: []const usize, at: Position) usize {
+        if (at.line >= starts.len) return text.len;
+        const start = starts[at.line];
+        const end = if (at.line + 1 < starts.len) starts[at.line + 1] - 1 else text.len;
+        return start + encoding.bytes(text[start..end], at.character);
+    }
+
+    fn utf16Units(byte: u8) usize {
+        return switch (byte) {
+            0x80...0xbf => 0,
+            0xf0...0xff => 2,
+            else => 1,
+        };
+    }
+};
 
 fn lineStarts(gpa: Allocator, text: []const u8) ![]const usize {
     var starts: std.ArrayList(usize) = .empty;
@@ -731,13 +752,6 @@ fn lineStarts(gpa: Allocator, text: []const u8) ![]const usize {
     try starts.append(gpa, 0);
     for (text, 0..) |byte, i| if (byte == '\n') try starts.append(gpa, i + 1);
     return starts.toOwnedSlice(gpa);
-}
-
-fn offset(lsp: *const Lsp, text: []const u8, starts: []const usize, at: Position) usize {
-    if (at.line >= starts.len) return text.len;
-    const start = starts[at.line];
-    const end = if (at.line + 1 < starts.len) starts[at.line + 1] - 1 else text.len;
-    return start + lsp.bytes(text[start..end], at.character);
 }
 
 fn fileUri(gpa: Allocator, path: []const u8) ![]u8 {
@@ -757,6 +771,19 @@ fn uriPath(gpa: Allocator, uri: []const u8) !?[]u8 {
     const path = try gpa.dupe(u8, encoded);
     defer gpa.free(path);
     return try gpa.dupe(u8, std.Uri.percentDecodeInPlace(path));
+}
+
+fn initTest(server: Server) Lsp {
+    var lsp: Lsp = .init(std.testing.allocator, std.testing.io);
+    lsp.running = .{ .server = server, .child = .{
+        .id = null,
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = null,
+        .stderr = null,
+        .request_resource_usage_statistics = false,
+    } };
+    return lsp;
 }
 
 test nextMessage {
@@ -785,16 +812,16 @@ test wantsSaves {
     }
 }
 
-test "units" {
-    var lsp: Lsp = .init(std.testing.allocator, std.testing.io);
+test Encoding {
     const text = "aé日😀b";
-    try std.testing.expectEqual(6, lsp.units(text));
-    try std.testing.expectEqual(0, lsp.bytes(text, 0));
-    try std.testing.expectEqual(3, lsp.bytes(text, 2));
-    try std.testing.expectEqual(10, lsp.bytes(text, 5));
-    try std.testing.expectEqual(text.len, lsp.bytes(text, 99));
-    lsp.utf8 = true;
-    try std.testing.expectEqual(text.len, lsp.units(text));
+    const utf16: Encoding = .utf16;
+    try std.testing.expectEqual(6, utf16.units(text));
+    try std.testing.expectEqual(0, utf16.bytes(text, 0));
+    try std.testing.expectEqual(3, utf16.bytes(text, 2));
+    try std.testing.expectEqual(10, utf16.bytes(text, 5));
+    try std.testing.expectEqual(text.len, utf16.bytes(text, 99));
+    const utf8: Encoding = .utf8;
+    try std.testing.expectEqual(text.len, utf8.units(text));
 }
 
 test "file uri" {
@@ -821,7 +848,7 @@ test "definition response" {
 
     var ed: Editor = .init(gpa, io);
     defer ed.deinit();
-    var lsp: Lsp = .init(gpa, io);
+    var lsp = initTest(.zls);
     defer lsp.deinit();
     try ed.open(a);
     const answers = struct {
@@ -840,7 +867,7 @@ test "definition response" {
             };
             l.lookup_request = .{ .id = 3, .line = 0, .character = 0 };
             e.lookup_wanted = .definition;
-            try l.handle(e, body);
+            try l.handle(e, &l.running.?, body);
         }
     };
     try answers.give(&lsp, &ed, dir, "a");
@@ -858,7 +885,7 @@ test "definition response" {
 
     lsp.lookup_request = .{ .id = 4, .line = 0, .character = 0 };
     ed.lookup_wanted = .definition;
-    try lsp.handle(&ed,
+    try lsp.handle(&ed, &lsp.running.?,
         \\{"id":4,"result":null}
     );
     try std.testing.expectEqualStrings("No LSP Definitions found", ed.message.items);
@@ -875,7 +902,7 @@ test "definition response" {
     lsp.document = .{ .path = try gpa.dupe(u8, a), .uri = try fileUri(gpa, a), .opened = true };
     lsp.lookup_request = .{ .id = 5, .line = 1, .character = 0 };
     ed.lookup_wanted = .references;
-    try lsp.handle(&ed, body);
+    try lsp.handle(&ed, &lsp.running.?, body);
     try std.testing.expectEqual(3, ed.picker.?.items.items.len);
     try std.testing.expect(mem.endsWith(u8, ed.picker.?.items.items[0], "/a:1:2: one"));
     try std.testing.expect(mem.endsWith(u8, ed.picker.?.items.items[2], "/b:2:3: é here"));
@@ -888,17 +915,17 @@ test "completion response" {
     const gpa = std.testing.allocator;
     var ed: Editor = .init(gpa, std.testing.io);
     defer ed.deinit();
-    var lsp: Lsp = .init(gpa, std.testing.io);
+    var lsp = initTest(.zls);
     defer lsp.deinit();
     for ([_]u21{ 'i', 'é', '.', 'f', 'o' }) |k| try ed.feed(k);
     try std.testing.expect(ed.completion_wanted);
     lsp.completion_request = .{ .id = 7, .line = 0, .character = 4 };
     try ed.feed('o');
-    try lsp.handle(&ed,
+    try lsp.handle(&ed, &lsp.running.?,
         \\{"id":6,"result":[{"label":"old"}]}
     );
     try std.testing.expect(ed.completion == null);
-    try lsp.handle(&ed,
+    try lsp.handle(&ed, &lsp.running.?,
         \\{"id":7,"result":{"isIncomplete":false,"items":[
         \\  {"label":"bar"}, {"nonsense":1}, {"label":"foot"},
         \\  {"label":"food","kind":3,"sortText":"1","textEdit":{"newText":"food()",
@@ -915,7 +942,7 @@ test "diagnostics" {
     const gpa = std.testing.allocator;
     var ed: Editor = .init(gpa, std.testing.io);
     defer ed.deinit();
-    var lsp: Lsp = .init(gpa, std.testing.io);
+    var lsp = initTest(.zls);
     defer lsp.deinit();
     try ed.text.appendSlice(gpa, "one\né bad\nx");
     lsp.document = .{
@@ -929,7 +956,7 @@ test "diagnostics" {
         \\ {"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":5}},"message":"oh"},
         \\ {"range":{"start":{"line":9,"character":2},"end":{"line":9,"character":5}},"severity":2}, 1]}}
     ;
-    try lsp.handle(&ed, message);
+    try lsp.handle(&ed, &lsp.running.?, message);
     const items = ed.diagnostics.?.items;
     try std.testing.expectEqual(2, items.len);
     try std.testing.expectEqual(7, items[0].start);
@@ -944,11 +971,11 @@ test "diagnostics" {
     const none =
         \\{"method":"textDocument/publishDiagnostics","params":{"uri":"file:///a%20b","diagnostics":[]}}
     ;
-    try lsp.handle(&ed, none);
+    try lsp.handle(&ed, &lsp.running.?, none);
     try std.testing.expectEqual(2, ed.diagnostics.?.items.len);
     try ed.feed('i');
     lsp.document.?.synced = ed.edit_count;
-    try lsp.handle(&ed, none);
+    try lsp.handle(&ed, &lsp.running.?, none);
     try std.testing.expectEqual(2, ed.diagnostics.?.items.len);
     try ed.feed(0x1b);
     try std.testing.expectEqual(0, ed.diagnostics.?.items.len);
@@ -958,7 +985,7 @@ test "implementations need support" {
     const gpa = std.testing.allocator;
     var ed: Editor = .init(gpa, std.testing.io);
     defer ed.deinit();
-    var lsp: Lsp = .init(gpa, std.testing.io);
+    var lsp = initTest(.gopls);
     defer lsp.deinit();
     lsp.document = .{
         .path = try gpa.dupe(u8, ""),
@@ -969,9 +996,7 @@ test "implementations need support" {
         .opened = true,
         .synced = ed.edit_count,
     };
-    lsp.server = 2;
-    defer lsp.server = null;
-    try lsp.handle(&ed,
+    try lsp.handle(&ed, &lsp.running.?,
         \\{"id":0,"result":{"capabilities":{"implementationProvider":false}}}
     );
     for ("gi") |k| try ed.feed(k);
@@ -979,12 +1004,12 @@ test "implementations need support" {
     try std.testing.expectEqualStrings("gopls cannot find implementations", ed.message.items);
     try std.testing.expectEqual(null, ed.lookup_wanted);
 
-    try lsp.handle(&ed,
+    try lsp.handle(&ed, &lsp.running.?,
         \\{"id":0,"result":{"capabilities":{"implementationProvider":{}}}}
     );
     for ("gi") |k| try ed.feed(k);
     try lsp.follow(&ed);
-    try std.testing.expect(mem.find(u8, lsp.outgoing.items, "textDocument/implementation") != null);
+    try std.testing.expect(mem.find(u8, lsp.running.?.outgoing.items, "textDocument/implementation") != null);
     try std.testing.expect(lsp.lookup_request != null);
 }
 
@@ -992,7 +1017,7 @@ test "odd messages are safe" {
     const gpa = std.testing.allocator;
     var ed: Editor = .init(gpa, std.testing.io);
     defer ed.deinit();
-    var lsp: Lsp = .init(gpa, std.testing.io);
+    var lsp = initTest(.zls);
     defer lsp.deinit();
     for ("iab") |k| try ed.feed(k);
     for ([_][]const u8{
@@ -1009,8 +1034,8 @@ test "odd messages are safe" {
         "{\"id\":0,\"result\":{\"capabilities\":{\"completionProvider\":{\"triggerCharacters\":[\".\",1,\"ab\"]}}}}",
     }) |body| {
         lsp.completion_request = .{ .id = 1, .line = 0, .character = 2 };
-        try lsp.handle(&ed, body);
+        try lsp.handle(&ed, &lsp.running.?, body);
     }
-    try std.testing.expectEqualStrings(".", lsp.triggers.items);
-    try std.testing.expect(mem.find(u8, lsp.outgoing.items, "\"result\":[null,null]") != null);
+    try std.testing.expectEqualStrings(".", lsp.running.?.triggers.items);
+    try std.testing.expect(mem.find(u8, lsp.running.?.outgoing.items, "\"result\":[null,null]") != null);
 }

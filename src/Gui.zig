@@ -12,6 +12,7 @@ const Lsp = @import("Lsp.zig");
 const Watch = @import("Watch.zig");
 const config = @import("gui/config.zig");
 const wayland = @import("gui/wayland.zig");
+const pipe = @import("pipe.zig");
 const Cursor = @import("gui/Cursor.zig");
 const Grid = @import("gui/Grid.zig");
 const Keymap = @import("gui/Keymap.zig");
@@ -27,7 +28,7 @@ window: *wayland.Window,
 library: *Library,
 renderer: Renderer,
 grid: Grid = .{},
-frame: std.ArrayList(u8) = .empty,
+frame: std.Io.Writer.Allocating,
 title: std.ArrayList(u8) = .empty,
 font_size: f32 = config.font_size,
 
@@ -52,6 +53,17 @@ const Transfer = struct { fd: posix.fd_t, text: []const u8, sent: usize = 0 };
 const ns_per_ms = std.time.ns_per_ms;
 const max_paste = 64 << 20;
 
+const slot = struct {
+    const window = 0;
+    const server = 1;
+    const search = server + Lsp.poll_count;
+    const watch = search + 1;
+    const selection = watch + 1;
+    const transfers = selection + 1;
+    const max_transfers = 8;
+    const count = transfers + max_transfers;
+};
+
 pub fn run(init: std.process.Init, ed: *Editor) !void {
     const gpa = init.gpa;
     var library: Library = try .init(gpa, init.io, init.environ_map, null);
@@ -73,6 +85,7 @@ pub fn run(init: std.process.Init, ed: *Editor) !void {
         .grep = .init(gpa, init.io),
         .watch = .init(gpa, init.io),
         .window = window,
+        .frame = .init(gpa),
         .library = &library,
         .renderer = .{ .gpa = gpa, .library = &library },
     };
@@ -88,7 +101,7 @@ fn deinit(gui: *Gui) void {
     gui.lsp.deinit();
     gui.renderer.deinit();
     gui.grid.deinit(gpa);
-    gui.frame.deinit(gpa);
+    gui.frame.deinit();
     gui.title.deinit(gpa);
     if (gui.keymap) |*k| k.deinit();
     if (gui.pasting != null) gui.endPaste();
@@ -96,10 +109,8 @@ fn deinit(gui: *Gui) void {
     gui.sending.deinit(gpa);
 }
 
-fn now() u64 {
-    var t: linux.timespec = undefined;
-    _ = linux.clock_gettime(.MONOTONIC, &t);
-    return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+fn now(gui: *const Gui) u64 {
+    return @intCast(std.Io.Clock.awake.now(gui.ed.io).nanoseconds);
 }
 
 fn pixelsFromPoints(points: f32, scale: u32) f32 {
@@ -127,45 +138,45 @@ fn turn(gui: *Gui) !void {
     try gui.window.setCursor(.text);
     try gui.window.flush();
 
-    var fds: [6 + 8]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-    fds[0] = .{ .fd = gui.window.fd, .events = posix.POLL.IN, .revents = 0 };
-    fds[1..3].* = gui.lsp.pollFds();
-    fds[3] = gui.grep.pollFd();
-    fds[4] = gui.watch.pollFd();
-    if (gui.pasting) |p| fds[5] = .{ .fd = p.fd, .events = posix.POLL.IN, .revents = 0 };
-    const sending = @min(gui.sending.items.len, fds.len - 6);
-    for (fds[6..][0..sending], gui.sending.items[0..sending]) |*fd, t| fd.* = .{ .fd = t.fd, .events = posix.POLL.OUT, .revents = 0 };
+    var fds: [slot.count]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    fds[slot.window] = .{ .fd = gui.window.fd, .events = posix.POLL.IN, .revents = 0 };
+    fds[slot.server..][0..Lsp.poll_count].* = gui.lsp.pollFds();
+    fds[slot.search] = gui.grep.pollFd();
+    fds[slot.watch] = gui.watch.pollFd();
+    if (gui.pasting) |p| fds[slot.selection] = .{ .fd = p.fd, .events = posix.POLL.IN, .revents = 0 };
+    const sending = @min(gui.sending.items.len, slot.max_transfers);
+    for (fds[slot.transfers..][0..sending], gui.sending.items[0..sending]) |*fd, t| fd.* = .{ .fd = t.fd, .events = posix.POLL.OUT, .revents = 0 };
     _ = try posix.poll(&fds, gui.timeout());
 
-    if (fds[1].revents != 0) {
+    if (fds[slot.server].revents != 0) {
         try gui.lsp.receive(gui.ed);
         gui.dirty = true;
     }
-    if (fds[3].revents != 0) {
+    if (fds[slot.search].revents != 0) {
         try gui.grep.receive(gui.ed);
         gui.dirty = true;
     }
-    if (fds[4].revents != 0) {
+    if (fds[slot.watch].revents != 0) {
         if (try gui.watch.receive(gui.ed)) gui.dirty = true;
     }
-    if (fds[5].revents != 0) try gui.continuePaste();
+    if (fds[slot.selection].revents != 0) try gui.continuePaste();
     var i = sending;
     while (i > 0) {
         i -= 1;
-        if (fds[6 + i].revents != 0) gui.continueTransfer(i);
+        if (fds[slot.transfers + i].revents != 0) gui.continueTransfer(i);
     }
-    if (fds[0].revents != 0) try gui.window.receive();
+    if (fds[slot.window].revents != 0) try gui.window.receive();
     while (gui.window.events.items.len > 0 and !gui.ed.quit) try gui.handle(gui.window.events.orderedRemove(0));
     if (gui.ed.quit) return;
-    if (gui.repeat) |*r| if (now() >= r.at) {
-        r.at = @max(r.at + std.time.ns_per_s / @max(gui.window.repeat_rate, 1), now());
+    if (gui.repeat) |*r| if (gui.now() >= r.at) {
+        r.at = @max(r.at + std.time.ns_per_s / @max(gui.window.repeat_rate, 1), gui.now());
         try gui.key(r.code);
     };
 }
 
 fn timeout(gui: *const Gui) i32 {
     const r = gui.repeat orelse return -1;
-    return @intCast(std.math.divCeil(u64, r.at -| now(), ns_per_ms) catch unreachable);
+    return @intCast(std.math.divCeil(u64, r.at -| gui.now(), ns_per_ms) catch unreachable);
 }
 
 fn draw(gui: *Gui) !void {
@@ -173,8 +184,8 @@ fn draw(gui: *Gui) !void {
     const buffer = (try gui.window.acquire()) orelse return;
     if (gui.dirty) {
         gui.frame.clearRetainingCapacity();
-        try display.render(gui.ed, &gui.frame, gui.gpa, gui.grid.rows, gui.grid.cols);
-        gui.grid.draw(gui.frame.items);
+        try display.render(gui.ed, &gui.frame.writer, gui.gpa, gui.grid.rows, gui.grid.cols);
+        gui.grid.draw(gui.frame.written());
         try gui.renderer.update(&gui.grid);
         try gui.updateTitle();
         gui.dirty = false;
@@ -187,7 +198,7 @@ fn draw(gui: *Gui) !void {
     } else gui.cursor.moveTo(target, .{ @floatFromInt(m.width), @floatFromInt(m.height) });
     gui.resized = false;
     if (gui.cursor.animating) {
-        const time = now();
+        const time = gui.now();
         const elapsed = if (gui.last_frame) |last| @min(time - last, 50 * ns_per_ms) else std.time.ns_per_s / 60;
         gui.cursor.update(@as(f32, @floatFromInt(elapsed)) / std.time.ns_per_s);
         gui.last_frame = if (gui.cursor.animating) time else null;
@@ -258,7 +269,7 @@ fn handle(gui: *Gui, event: wayland.Event) !void {
         .key => |k| if (k.pressed) {
             const pressed = gui.symbolOf(k.code) orelse return;
             if (gui.window.repeat_rate > 0 and !pressed.symbol.isModifier())
-                gui.repeat = .{ .code = k.code, .at = now() + gui.window.repeat_delay * ns_per_ms };
+                gui.repeat = .{ .code = k.code, .at = gui.now() + gui.window.repeat_delay * ns_per_ms };
             try gui.key(k.code);
         } else if (gui.repeat) |r| {
             if (r.code == k.code) gui.repeat = null;
@@ -266,8 +277,7 @@ fn handle(gui: *Gui, event: wayland.Event) !void {
         .button => |b| if (b.pressed and b.code == 0x112) try gui.paste(.primary),
         .scroll => |s| try gui.scroll(s.clicks, s.pixels),
         .send => |s| {
-            const nonblocking: u32 = @bitCast(linux.O{ .NONBLOCK = true });
-            _ = linux.fcntl(s.fd, linux.F.SETFL, nonblocking);
+            pipe.setNonBlocking(s.fd) catch {};
             const text = try gui.gpa.dupe(u8, gui.window.selections[@backingInt(s.selection)].copied);
             try gui.sending.append(gui.gpa, .{ .fd = s.fd, .text = text });
         },

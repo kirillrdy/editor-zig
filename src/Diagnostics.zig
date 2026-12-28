@@ -75,12 +75,12 @@ pub fn shift(d: *Diagnostics, pos: usize, old: usize, new: usize) void {
     }
 }
 
-pub fn inLine(d: *const Diagnostics, start: usize, end: usize) []const Item {
+pub fn inLine(items: []const Item, start: usize, end: usize) []const Item {
     var from: usize = 0;
-    while (from < d.items.len and d.items[from].start < start) from += 1;
+    while (from < items.len and items[from].start < start) from += 1;
     var to = from;
-    while (to < d.items.len and d.items[to].start <= end) to += 1;
-    return d.items[from..to];
+    while (to < items.len and items[to].start <= end) to += 1;
+    return items[from..to];
 }
 
 pub fn worst(items: []const Item) ?Item {
@@ -105,9 +105,9 @@ test Diagnostics {
     const expectEqual = std.testing.expectEqual;
     try expectEqual(3, d.items.len);
     try std.testing.expectEqualStrings("a", d.items[0].message);
-    try expectEqual(2, d.inLine(5, 12).len);
-    try expectEqual(0, d.inLine(5, 9).len);
-    try std.testing.expectEqualStrings("c", worst(d.inLine(5, 12)).?.message);
+    try expectEqual(2, inLine(d.items, 5, 12).len);
+    try expectEqual(0, inLine(d.items, 5, 9).len);
+    try std.testing.expectEqualStrings("c", worst(inLine(d.items, 5, 12)).?.message);
 
     d.shift(5, 0, 3);
     try expectEqual(13, d.items[1].start);

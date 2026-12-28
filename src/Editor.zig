@@ -266,17 +266,7 @@ pub fn reloadIfChanged(ed: *Editor, check_content: bool) !bool {
     ed.loaded_empty = new_loaded_empty;
     ed.final_newline = new_final_newline;
 
-    if (mem.findDiff(u8, old, new)) |start| {
-        var same: usize = 0;
-        while (same < @min(old.len, new.len) - start and
-            old[old.len - 1 - same] == new[new.len - 1 - same]) same += 1;
-        ed.group_open = false;
-        ed.repeatable = false;
-        try ed.replace(start, old.len - same - start, new[start .. new.len - same]);
-        ed.group_open = false;
-    } else {
-        ed.edit_count += 1;
-    }
+    if (!try ed.replaceText(new)) ed.edit_count += 1;
     ed.saved_id = ed.stateId();
     ed.save_count += 1;
 
@@ -643,10 +633,17 @@ fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
     defer gpa.free(formatted);
     ed.final_newline = mem.endsWith(u8, formatted, "\n");
     const new = formatted[0 .. formatted.len - @intFromBool(ed.final_newline)];
-    if (mem.eql(u8, old, new)) return null;
 
     const cursor = format.mapOffset(old, new, ed.cursor);
-    const start = mem.findDiff(u8, old, new).?;
+    if (!try ed.replaceText(new)) return null;
+    ed.cursor = cursor;
+    ed.clampCursor();
+    return null;
+}
+
+fn replaceText(ed: *Editor, new: []const u8) !bool {
+    const old = ed.text.items;
+    const start = mem.findDiff(u8, old, new) orelse return false;
     var same: usize = 0;
     while (same < @min(old.len, new.len) - start and
         old[old.len - 1 - same] == new[new.len - 1 - same]) same += 1;
@@ -654,9 +651,7 @@ fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
     ed.repeatable = false;
     try ed.replace(start, old.len - same - start, new[start .. new.len - same]);
     ed.group_open = false;
-    ed.cursor = cursor;
-    ed.clampCursor();
-    return null;
+    return true;
 }
 
 fn splice(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
@@ -703,12 +698,8 @@ fn replace(ed: *Editor, pos: usize, len: usize, bytes: []const u8) !void {
 fn undo(ed: *Editor) !void {
     try ed.redo_stack.ensureUnusedCapacity(ed.gpa, 1);
     const group = ed.undo_stack.pop() orelse return ed.say("Already at oldest change", .{});
-    var i = group.edits.items.len;
-    while (i > 0) {
-        i -= 1;
-        const e = group.edits.items[i];
-        try ed.splice(e.pos, e.inserted.items.len, e.removed);
-    }
+    var it = mem.reverseIterator(group.edits.items);
+    while (it.next()) |e| try ed.splice(e.pos, e.inserted.items.len, e.removed);
     ed.cursor = group.cursor;
     ed.redo_stack.appendAssumeCapacity(group);
 }

@@ -61,8 +61,8 @@ pub fn main(init: std.process.Init) !u8 {
     var watch: Watch = .init(gpa, io);
     defer watch.deinit();
 
-    var frame: std.ArrayList(u8) = .empty;
-    defer frame.deinit(gpa);
+    var frame: Io.Writer.Allocating = .init(gpa);
+    defer frame.deinit();
     var buf: [4096]u8 = undefined;
     var len: usize = 0;
 
@@ -91,8 +91,8 @@ pub fn main(init: std.process.Init) !u8 {
             if (!(try wait(0, null, null, null)).input) {
                 const size = windowSize();
                 frame.clearRetainingCapacity();
-                try display.render(&ed, &frame, gpa, size.row, size.col);
-                try Io.File.stdout().writeStreamingAll(io, frame.items);
+                try display.render(&ed, &frame.writer, gpa, size.row, size.col);
+                try Io.File.stdout().writeStreamingAll(io, frame.written());
                 const ready = try wait(-1, &lsp, &grep, &watch);
                 if (ready.server) try lsp.receive(&ed);
                 if (ready.search) try grep.receive(&ed);
@@ -108,21 +108,29 @@ pub fn main(init: std.process.Init) !u8 {
     }
 }
 
+const slot = struct {
+    const terminal = 0;
+    const server = 1;
+    const search = server + Lsp.poll_count;
+    const watch = search + 1;
+    const count = watch + 1;
+};
+
 const Ready = struct { input: bool = false, server: bool = false, search: bool = false, watch: bool = false };
 
 fn wait(timeout_ms: i32, lsp: ?*const Lsp, grep: ?*const Grep, watch: ?*const Watch) !Ready {
-    var fds: [5]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-    fds[0] = .{ .fd = stdin, .events = posix.POLL.IN, .revents = 0 };
-    if (lsp) |l| fds[1..3].* = l.pollFds();
-    if (grep) |g| fds[3] = g.pollFd();
-    if (watch) |w| fds[4] = w.pollFd();
+    var fds: [slot.count]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
+    fds[slot.terminal] = .{ .fd = stdin, .events = posix.POLL.IN, .revents = 0 };
+    if (lsp) |l| fds[slot.server..][0..Lsp.poll_count].* = l.pollFds();
+    if (grep) |g| fds[slot.search] = g.pollFd();
+    if (watch) |w| fds[slot.watch] = w.pollFd();
     const rc = posix.system.poll(&fds, fds.len, timeout_ms);
     return switch (posix.errno(rc)) {
         .SUCCESS => .{
-            .input = fds[0].revents != 0,
-            .server = fds[1].revents != 0,
-            .search = fds[3].revents != 0,
-            .watch = fds[4].revents != 0,
+            .input = fds[slot.terminal].revents != 0,
+            .server = fds[slot.server].revents != 0,
+            .search = fds[slot.search].revents != 0,
+            .watch = fds[slot.watch].revents != 0,
         },
         .INTR => .{},
         else => error.PollFailed,

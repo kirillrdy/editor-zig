@@ -88,16 +88,13 @@ pub fn receive(grep: *Grep, ed: *Editor) !void {
     var done = false;
     for (0..16) |_| {
         const space = try grep.incoming.addManyAsSlice(grep.gpa, 64 * 1024);
-        const result = posix.read(child.stdout.?.handle, space);
+        const result = child.stdout.?.readStreaming(grep.io, &.{space});
         const n = result catch 0;
         grep.incoming.shrinkRetainingCapacity(grep.incoming.items.len - space.len + n);
-        if (result) |_| {
-            done = n == 0;
-        } else |err| {
+        if (result) |_| {} else |err| {
             done = err != error.WouldBlock;
             break;
         }
-        if (done) break;
     }
     const full = try grep.passOn(picker);
     if (full or done) grep.stop();

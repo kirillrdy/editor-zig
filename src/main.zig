@@ -101,9 +101,10 @@ pub fn main(init: std.process.Init) !u8 {
             }
         }
 
-        const n = try posix.read(stdin, buf[len..]);
-        if (n == 0) return 1;
-        len += n;
+        len += Io.File.stdin().readStreaming(io, &.{buf[len..]}) catch |err| switch (err) {
+            error.EndOfStream => return 1,
+            else => return err,
+        };
     }
 }
 

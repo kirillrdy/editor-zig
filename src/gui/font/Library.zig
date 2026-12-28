@@ -1,8 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const linux = std.os.linux;
-const posix = std.posix;
 const config = @import("../config.zig");
 const unicode = @import("../unicode.zig");
 const Face = @import("Face.zig");
@@ -24,12 +22,12 @@ metrics: Metrics = undefined,
 size: f32 = 0,
 
 const Font = struct {
-    path: [:0]const u8,
+    path: []const u8,
     member: usize,
     family: []const u8,
     weight: u16,
     italic: bool,
-    face: union(enum) { unloaded, failed, loaded: Face } = .unloaded,
+    face: union(enum) { unloaded, failed, loaded: struct { face: Face, map: Io.File.MemoryMap } } = .unloaded,
 };
 
 pub const Metrics = struct {
@@ -63,6 +61,10 @@ pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map, fam
 }
 
 pub fn deinit(lib: *Library) void {
+    for (lib.fonts.items) |*f| switch (f.face) {
+        .loaded => |*loaded| loaded.map.destroy(lib.io),
+        else => {},
+    };
     lib.fonts.deinit(lib.gpa);
     lib.fallbacks.deinit(lib.gpa);
     lib.glyphs.deinit(lib.gpa);
@@ -133,14 +135,15 @@ fn scanDir(lib: *Library, tmp: Allocator, path: []const u8) !void {
         const extension = std.fs.path.extension(entry.basename);
         for ([_][]const u8{ ".ttf", ".otf", ".ttc", ".otc" }) |known| {
             if (!std.ascii.eqlIgnoreCase(extension, known)) continue;
-            try lib.addFile(try std.fmt.allocPrintSentinel(lib.arena.allocator(), "{s}/{s}", .{ path, entry.path }, 0));
+            try lib.addFile(try std.fmt.allocPrint(lib.arena.allocator(), "{s}/{s}", .{ path, entry.path }));
         }
     }
 }
 
-fn addFile(lib: *Library, path: [:0]const u8) !void {
-    const file = map(path) orelse return;
-    defer posix.munmap(file);
+fn addFile(lib: *Library, path: []const u8) !void {
+    var mm = lib.map(path) orelse return;
+    defer mm.destroy(lib.io);
+    const file = mm.memory;
     var member: usize = 0;
     while (Face.Directory.init(.{ .bytes = file }, member)) |d| : (member += 1) {
         const family = (try familyName(lib.arena.allocator(), d.find("name") orelse continue)) orelse continue;
@@ -162,14 +165,17 @@ fn addFile(lib: *Library, path: [:0]const u8) !void {
     }
 }
 
-fn map(path: [:0]const u8) ?[]align(std.heap.page_size_min) const u8 {
-    const opened = linux.open(path, .{ .CLOEXEC = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return null;
-    const fd: posix.fd_t = @intCast(opened);
-    defer _ = linux.close(fd);
-    const size = linux.lseek(fd, 0, linux.SEEK.END);
-    if (linux.errno(size) != .SUCCESS or size == 0) return null;
-    return posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0) catch null;
+fn map(lib: *Library, path: []const u8) ?Io.File.MemoryMap {
+    const file = Io.Dir.openFileAbsolute(lib.io, path, .{}) catch return null;
+    defer file.close(lib.io);
+    const stat = file.stat(lib.io) catch return null;
+    if (stat.kind != .file or stat.size == 0) return null;
+    const len = std.math.cast(usize, stat.size) orelse return null;
+    return file.createMemoryMap(lib.io, .{
+        .len = len,
+        .protection = .{ .read = true, .write = false },
+        .populate = false,
+    }) catch null;
 }
 
 fn familyName(arena: Allocator, name: Face.Table) Allocator.Error!?[]const u8 {
@@ -207,10 +213,14 @@ fn load(lib: *Library, i: usize) ?*Face {
     const f = &lib.fonts.items[i];
     if (f.face == .unloaded) {
         f.face = .failed;
-        const file = map(f.path) orelse return null;
-        f.face = .{ .loaded = Face.init(file, f.member, @floatFromInt(f.weight)) catch return null };
+        var mm = lib.map(f.path) orelse return null;
+        const face = Face.init(mm.memory, f.member, @floatFromInt(f.weight)) catch {
+            mm.destroy(lib.io);
+            return null;
+        };
+        f.face = .{ .loaded = .{ .face = face, .map = mm } };
     }
-    return if (f.face == .loaded) &f.face.loaded else null;
+    return if (f.face == .loaded) &f.face.loaded.face else null;
 }
 
 fn has(lib: *Library, i: usize, cp: u21) bool {

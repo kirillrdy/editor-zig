@@ -352,13 +352,10 @@ fn flush(lsp: *Lsp, ed: *Editor) !void {
     var done: usize = 0;
     while (lsp.server != null and done < lsp.outgoing.items.len) {
         const rest = lsp.outgoing.items[done..];
-        const rc = posix.system.write(lsp.child.stdin.?.handle, rest.ptr, rest.len);
-        switch (posix.errno(rc)) {
-            .SUCCESS => done += @intCast(rc),
-            .INTR => {},
-            .AGAIN => break,
+        done += lsp.child.stdin.?.writeStreaming(lsp.io, &.{}, &.{rest}, 1) catch |err| switch (err) {
+            error.WouldBlock => break,
             else => return lsp.fail(ed),
-        }
+        };
     }
     try lsp.outgoing.replaceRange(lsp.gpa, 0, done, "");
 }
@@ -366,12 +363,10 @@ fn flush(lsp: *Lsp, ed: *Editor) !void {
 pub fn receive(lsp: *Lsp, ed: *Editor) !void {
     while (lsp.server != null) {
         const space = try lsp.incoming.addManyAsSlice(lsp.gpa, 64 * 1024);
-        const result = posix.read(lsp.child.stdout.?.handle, space);
+        const result = lsp.child.stdout.?.readStreaming(lsp.io, &.{space});
         const n = result catch 0;
         lsp.incoming.shrinkRetainingCapacity(lsp.incoming.items.len - space.len + n);
-        if (result) |_| {
-            if (n == 0) return lsp.fail(ed);
-        } else |err| {
+        if (result) |_| {} else |err| {
             if (err != error.WouldBlock) return lsp.fail(ed);
             break;
         }

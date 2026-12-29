@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const config = @import("../config.zig");
@@ -91,8 +92,12 @@ fn scan(lib: *Library, environ: *const std.process.Environ.Map) !void {
     const tmp = scratch.allocator();
 
     var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for ([_][]const u8{ "/usr/share/fonts", "/usr/local/share/fonts" }) |d| try dirs.put(tmp, d, {});
-    if (environ.get("HOME")) |home| for ([_][]const u8{ ".fonts", ".local/share/fonts" }) |d| {
+    const system_dirs: []const []const u8, const home_dirs: []const []const u8 = if (builtin.os.tag == .macos)
+        .{ &.{ "/System/Library/Fonts", "/Library/Fonts" }, &.{"Library/Fonts"} }
+    else
+        .{ &.{ "/usr/share/fonts", "/usr/local/share/fonts" }, &.{ ".fonts", ".local/share/fonts" } };
+    for (system_dirs) |d| try dirs.put(tmp, d, {});
+    if (environ.get("HOME")) |home| for (home_dirs) |d| {
         try dirs.put(tmp, try std.fmt.allocPrint(tmp, "{s}/{s}", .{ home, d }), {});
     };
     try lib.readFontconfig(tmp, "/etc/fonts/fonts.conf", &dirs);
@@ -191,6 +196,13 @@ fn familyName(arena: Allocator, name: Face.Table) Allocator.Error!?[]const u8 {
         }
         return out;
     }
+    for (0..name.u16At(2)) |i| {
+        const record = name.from(6 + i * 12);
+        if (record.u16At(0) != 1 or record.u16At(4) != 0 or record.u16At(6) != 1) continue;
+        const out = try arena.dupe(u8, strings.slice(record.u16At(10), record.u16At(8)).bytes);
+        for (out) |*c| c.* = if (c.* < 0x80) std.ascii.toLower(c.*) else '?';
+        return out;
+    }
     return null;
 }
 
@@ -236,7 +248,9 @@ fn fontFor(lib: *Library, c: Character, as_picture: bool) !?usize {
 }
 
 fn findFont(lib: *Library, c: Character, as_picture: bool) ?usize {
-    if (as_picture) if (lib.match(config.emoji_font, false, false)) |i| if (lib.has(i, c.cp)) return i;
+    if (as_picture) for (config.emoji_fonts) |name| {
+        if (lib.match(name, false, false)) |i| if (lib.has(i, c.cp)) return i;
+    };
     if (lib.match(lib.family, c.bold, c.italic)) |i| if (lib.has(i, c.cp)) return i;
     for (config.fallback_fonts) |name| {
         if (lib.match(name, c.bold, c.italic)) |i| if (lib.has(i, c.cp)) return i;

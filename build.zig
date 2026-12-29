@@ -12,6 +12,16 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    if (target.result.os.tag == .macos) {
+        const mod = exe.root_module;
+        if (b.graph.environ_map.get("SDKROOT")) |sdk| {
+            mod.addSystemFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{sdk}) });
+            mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sdk}) });
+        }
+        mod.link_libc = true;
+        mod.linkSystemLibrary("objc", .{});
+        for ([_][]const u8{ "AppKit", "Carbon", "CoreFoundation", "CoreGraphics", "IOSurface", "QuartzCore" }) |name| mod.linkFramework(name, .{});
+    }
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

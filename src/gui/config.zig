@@ -1,10 +1,11 @@
 pub const font_size = 14;
 pub const fonts = [_][]const u8{
-    "adwaita mono",     "jetbrains mono",  "jetbrainsmono nerd font mono", "fira code",
-    "dejavu sans mono", "liberation mono", "noto sans mono",
+    "adwaita mono", "jetbrains mono",   "jetbrainsmono nerd font mono", "jetbrainsmono nfm",
+    "fira code",    "dejavu sans mono", "liberation mono",              "noto sans mono",
+    "menlo",
 };
-pub const fallback_fonts = [_][]const u8{ "dejavu sans mono", "dejavu sans", "noto sans mono cjk jp", "freemono", "unifont" };
-pub const emoji_font = "noto color emoji";
+pub const fallback_fonts = [_][]const u8{ "dejavu sans mono", "dejavu sans", "noto sans mono cjk jp", "freemono", "unifont", "menlo", "apple symbols", "hiragino sans gb" };
+pub const emoji_fonts = [_][]const u8{ "noto color emoji", "apple color emoji" };
 
 pub const columns = 110;
 pub const rows = 36;

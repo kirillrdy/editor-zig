@@ -3,7 +3,9 @@ const posix = std.posix;
 const Io = std.Io;
 const Editor = @import("Editor.zig");
 const Grep = @import("Grep.zig");
-const has_gui = @import("builtin").os.tag == .linux;
+const builtin = @import("builtin");
+const has_gui = builtin.os.tag == .linux or builtin.os.tag == .macos;
+const platform = if (has_gui) @import("gui/platform.zig") else struct {};
 const Gui = if (has_gui) @import("Gui.zig") else struct {};
 const Lsp = @import("Lsp.zig");
 const Watch = @import("Watch.zig");
@@ -39,13 +41,21 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
 
+    if (builtin.os.tag == .macos and !use_gui and std.c.getppid() == 1 and std.c.isatty(stdin) == 0) {
+        use_gui = true;
+        if (init.environ_map.get("HOME")) |home| std.process.setCurrentPath(io, home) catch {};
+    }
+
     var ed: Editor = .init(gpa, io);
     defer ed.deinit();
     if (file) |path| try ed.open(path);
 
     if (use_gui) {
-        if (!has_gui) return error.GuiLinuxOnly;
-        try Gui.run(init, &ed);
+        if (!has_gui) return error.GuiNotSupported;
+        Gui.run(init, &ed) catch |err| {
+            if (platform.explain(err)) |text| std.process.fatal("{s}", .{text});
+            return err;
+        };
         return 0;
     }
 

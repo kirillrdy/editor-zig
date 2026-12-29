@@ -5,7 +5,7 @@ const Allocator = std.mem.Allocator;
 const Cursor = @import("Cursor.zig");
 const Grid = @import("Grid.zig");
 const Library = @import("font/Library.zig");
-const Buffer = @import("wayland.zig").Buffer;
+const Buffer = @import("platform.zig").Buffer;
 const config = @import("config.zig");
 
 gpa: Allocator,
@@ -88,7 +88,7 @@ fn glyphOf(r: *Renderer, cell: Grid.Cell) !?*const Library.Glyph {
 fn drawRow(r: *Renderer, cells: []const Grid.Cell, y: usize) !void {
     const m = r.library.metrics;
     const top = y * m.height;
-    const canvas: Canvas = .{ .pixels = r.pixels, .width = r.width, .top = top, .bottom = @min(top + m.height, r.height) };
+    const canvas: Canvas = .{ .pixels = r.pixels, .stride = r.width, .width = r.width, .top = top, .bottom = @min(top + m.height, r.height) };
     for (cells, 0..) |cell, x| canvas.fill(x * m.width, top, (x + 1) * m.width, top + m.height, look(cell).bg);
     for (cells, 0..) |cell, x| {
         const fg = look(cell).fg;
@@ -115,7 +115,7 @@ pub fn present(r: *Renderer, b: *Buffer, cursor: CursorView) !?[2]usize {
         @memset(list.items, 0);
         list.items[0] = r.versions.items[0];
         if (list == &b.rows) {
-            @memcpy(b.pixels()[0..r.pixels.len], r.pixels);
+            r.copyRows(b, 0, r.height);
             @memcpy(list.items, r.versions.items);
         } else {
             top = 0;
@@ -130,9 +130,7 @@ pub fn present(r: *Renderer, b: *Buffer, cursor: CursorView) !?[2]usize {
         const start = y * m.height;
         const end = @min(start + m.height, r.height);
         if (drawn.* != version) {
-            const from = start * r.width;
-            const to = end * r.width;
-            @memcpy(b.pixels()[from..to], r.pixels[from..to]);
+            r.copyRows(b, start, end);
             drawn.* = version;
         }
         const has_cursor = y >= first and y <= last;
@@ -147,7 +145,7 @@ pub fn present(r: *Renderer, b: *Buffer, cursor: CursorView) !?[2]usize {
         }
     }
 
-    const canvas: Canvas = .{ .pixels = b.pixels(), .width = r.width, .top = 0, .bottom = r.height };
+    const canvas: Canvas = .{ .pixels = b.pixels(), .stride = b.stride(), .width = r.width, .top = 0, .bottom = r.height };
     if (cursor.focused) {
         canvas.fillQuad(quad, config.cursor);
         if (cursor.under) |at| if (at.y < r.rows and at.x < r.cols) {
@@ -166,6 +164,11 @@ pub fn present(r: *Renderer, b: *Buffer, cursor: CursorView) !?[2]usize {
         canvas.fill(right -| m.line, quad_top, right, quad_bottom, config.cursor);
     }
     return if (top < bottom) .{ top, bottom } else null;
+}
+
+fn copyRows(r: *const Renderer, b: *Buffer, top: usize, bottom: usize) void {
+    const out = b.pixels();
+    for (top..bottom) |y| @memcpy(out[y * b.stride() ..][0..r.width], r.pixels[y * r.width ..][0..r.width]);
 }
 
 const Quad = struct {
@@ -238,6 +241,7 @@ const Quad = struct {
 
 const Canvas = struct {
     pixels: []u32,
+    stride: usize,
     width: usize,
     top: usize,
     bottom: usize,
@@ -246,7 +250,7 @@ const Canvas = struct {
         const start = @min(left, c.width);
         const end = @max(start, @min(right, c.width));
         for (@min(top, c.bottom)..@max(@min(top, c.bottom), @min(bottom, c.bottom))) |y|
-            @memset(c.pixels[y * c.width ..][start..end], color);
+            @memset(c.pixels[y * c.stride ..][start..end], color);
     }
 
     fn fillQuad(c: Canvas, q: Quad, color: u24) void {
@@ -261,7 +265,7 @@ const Canvas = struct {
                 inner_start = end;
                 inner_end = end;
             }
-            const line = c.pixels[y * c.width ..][0..c.width];
+            const line = c.pixels[y * c.stride ..][0..c.width];
             for (start..inner_start) |x| blend(&line[x], color, q.coverage(x, y));
             @memset(line[inner_start..inner_end], color);
             for (inner_end..@max(inner_end, end)) |x| blend(&line[x], color, q.coverage(x, y));
@@ -280,7 +284,7 @@ const Canvas = struct {
         for (@min(skip_y, end_y)..end_y) |glyph_y| {
             const y: usize = @intCast(top + @as(isize, @intCast(glyph_y)));
             const x: usize = @intCast(left + @as(isize, @intCast(skip_x)));
-            const out = c.pixels[y * c.width + x ..][0 .. end_x - skip_x];
+            const out = c.pixels[y * c.stride + x ..][0 .. end_x - skip_x];
             if (glyph.picture) |picture| {
                 for (out, picture[glyph_y * m.width ..][skip_x..end_x], x..) |*to, pixel, at| {
                     if (inside == null or inside.?.coverage(at, y) > 0.5) to.* = over(@truncate(to.*), pixel);
@@ -318,7 +322,7 @@ fn over(under: u24, p: [4]u8) u24 {
 
 test "quads" {
     var pixels: [20 * 20]u32 = undefined;
-    const canvas: Canvas = .{ .pixels = &pixels, .width = 20, .top = 0, .bottom = 20 };
+    const canvas: Canvas = .{ .pixels = &pixels, .stride = 20, .width = 20, .top = 0, .bottom = 20 };
     @memset(&pixels, 0);
     canvas.fillQuad(.init(.{ .{ 3, 2 }, .{ 8, 2 }, .{ 8, 12 }, .{ 3, 12 } }), 0xFFFFFF);
     for (0..20) |y| for (0..20) |x| {

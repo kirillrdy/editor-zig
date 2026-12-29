@@ -10,6 +10,7 @@ loca: Table,
 cff: ?Cff,
 cblc: Table,
 cbdt: Table,
+sbix: Table,
 hmtx: Table,
 cmap: Table,
 long_loca: bool,
@@ -99,6 +100,7 @@ pub fn init(file: []const u8, member: usize, weight: f32) error{UnsupportedFont}
         .cff = cff,
         .cblc = d.find("CBLC") orelse .{},
         .cbdt = d.find("CBDT") orelse .{},
+        .sbix = d.find("sbix") orelse .{},
         .hmtx = d.find("hmtx") orelse return error.UnsupportedFont,
         .cmap = chooseCmap(d.find("cmap") orelse return error.UnsupportedFont) orelse return error.UnsupportedFont,
         .long_loca = head.u16At(50) != 0,
@@ -112,7 +114,7 @@ pub fn init(file: []const u8, member: usize, weight: f32) error{UnsupportedFont}
         .underline_position = -post.unitsAt(8),
         .underline_thickness = post.unitsAt(10),
     };
-    if (f.cff == null and f.glyf.bytes.len == 0 and f.cblc.bytes.len == 0) return error.UnsupportedFont;
+    if (f.cff == null and f.glyf.bytes.len == 0 and f.cblc.bytes.len == 0 and f.sbix.bytes.len == 0) return error.UnsupportedFont;
     return f;
 }
 
@@ -207,6 +209,7 @@ pub fn advance(f: *const Face, glyph: u16) f32 {
 pub const Bitmap = struct { png: []const u8, advance: f32 };
 
 pub fn bitmap(f: *const Face, glyph: u16) ?Bitmap {
+    if (f.sbix.bytes.len > 0) return f.appleBitmap(glyph);
     if (f.cblc.u32At(4) == 0) return null;
     const strike = f.cblc.from(8);
     const subtables = f.cblc.from(strike.u32At(0));
@@ -229,6 +232,28 @@ pub fn bitmap(f: *const Face, glyph: u16) ?Bitmap {
             else => return null,
         };
         return .{ .png = entry.slice(header + 4, entry.u32At(header)).bytes, .advance = @floatFromInt(entry.u8At(4)) };
+    }
+    return null;
+}
+
+fn appleBitmap(f: *const Face, glyph: u16) ?Bitmap {
+    var strike: Table = .{};
+    for (0..@min(f.sbix.u32At(4), 0xFF)) |i| {
+        const other = f.sbix.from(f.sbix.u32At(8 + i * 4));
+        if (other.u16At(0) > strike.u16At(0)) strike = other;
+    }
+    var index = glyph;
+    for (0..2) |_| {
+        if (index >= f.glyph_count) return null;
+        const start = strike.u32At(4 + @as(usize, index) * 4);
+        const end = strike.u32At(8 + @as(usize, index) * 4);
+        if (end <= start or end - start <= 8) return null;
+        const entry = strike.slice(start, end - start);
+        switch (entry.u32At(4)) {
+            0x706E6720 => return .{ .png = entry.from(8).bytes, .advance = @floatFromInt(strike.u16At(0)) },
+            0x64757065 => index = entry.u16At(8),
+            else => return null,
+        }
     }
     return null;
 }

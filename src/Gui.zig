@@ -1,8 +1,8 @@
 const Gui = @This();
 
 const std = @import("std");
-const linux = std.os.linux;
 const posix = std.posix;
+const system = posix.system;
 const Allocator = std.mem.Allocator;
 const display = @import("display.zig");
 const input = @import("input.zig");
@@ -11,7 +11,7 @@ const Grep = @import("Grep.zig");
 const Lsp = @import("Lsp.zig");
 const Watch = @import("Watch.zig");
 const config = @import("gui/config.zig");
-const wayland = @import("gui/wayland.zig");
+const platform = @import("gui/platform.zig");
 const pipe = @import("pipe.zig");
 const Cursor = @import("gui/Cursor.zig");
 const Grid = @import("gui/Grid.zig");
@@ -24,7 +24,7 @@ ed: *Editor,
 lsp: Lsp,
 grep: Grep,
 watch: Watch,
-window: *wayland.Window,
+window: *platform.Window,
 library: *Library,
 renderer: Renderer,
 grid: Grid = .{},
@@ -69,7 +69,7 @@ pub fn run(init: std.process.Init, ed: *Editor) !void {
     var library: Library = try .init(gpa, init.io, init.environ_map, null);
     defer library.deinit();
     library.setSize(pixelsFromPoints(config.font_size, 120));
-    const window = try wayland.Window.open(
+    const window = try platform.Window.open(
         gpa,
         init.environ_map,
         "editor",
@@ -136,17 +136,15 @@ fn turn(gui: *Gui) !void {
     try gui.shareCopied();
     try gui.draw();
     try gui.window.setCursor(.text);
-    try gui.window.flush();
 
     var fds: [slot.count]posix.pollfd = @splat(.{ .fd = -1, .events = 0, .revents = 0 });
-    fds[slot.window] = .{ .fd = gui.window.fd, .events = posix.POLL.IN, .revents = 0 };
     fds[slot.server..][0..Lsp.poll_count].* = gui.lsp.pollFds();
     fds[slot.search] = gui.grep.pollFd();
     fds[slot.watch] = gui.watch.pollFd();
     if (gui.pasting) |p| fds[slot.selection] = .{ .fd = p.fd, .events = posix.POLL.IN, .revents = 0 };
     const sending = @min(gui.sending.items.len, slot.max_transfers);
     for (fds[slot.transfers..][0..sending], gui.sending.items[0..sending]) |*fd, t| fd.* = .{ .fd = t.fd, .events = posix.POLL.OUT, .revents = 0 };
-    _ = try posix.poll(&fds, gui.timeout());
+    try gui.window.waitForEvents(&fds, gui.timeout(), .{ .context = gui, .call = redraw });
 
     if (fds[slot.server].revents != 0) {
         try gui.lsp.receive(gui.ed);
@@ -165,13 +163,19 @@ fn turn(gui: *Gui) !void {
         i -= 1;
         if (fds[slot.transfers + i].revents != 0) gui.continueTransfer(i);
     }
-    if (fds[slot.window].revents != 0) try gui.window.receive();
     while (gui.window.events.items.len > 0 and !gui.ed.quit) try gui.handle(gui.window.events.orderedRemove(0));
     if (gui.ed.quit) return;
     if (gui.repeat) |*r| if (gui.now() >= r.at) {
         r.at = @max(r.at + std.time.ns_per_s / @max(gui.window.repeat_rate, 1), gui.now());
         try gui.key(r.code);
     };
+}
+
+fn redraw(context: *anyopaque) anyerror!void {
+    const gui: *Gui = @ptrCast(@alignCast(context));
+    const width, const height = gui.window.pixelSize();
+    if (width != gui.renderer.width or height != gui.renderer.height) try gui.resize();
+    try gui.draw();
 }
 
 fn timeout(gui: *const Gui) i32 {
@@ -242,16 +246,11 @@ fn feed(gui: *Gui, k: input.Key) !void {
     gui.dirty = true;
 }
 
-fn handle(gui: *Gui, event: wayland.Event) !void {
+fn handle(gui: *Gui, event: platform.Event) !void {
     switch (event) {
         .resize => try gui.resize(),
         .frame, .pointer, .pointer_left => {},
-        .close => if (gui.ed.modified()) {
-            try gui.ed.say("Unsaved changes (:wq to save them, :q! to discard them)", .{});
-            gui.dirty = true;
-        } else {
-            gui.ed.quit = true;
-        },
+        .close => try gui.close(),
         .focus => |focused| {
             gui.focused = focused;
             gui.dirty = true;
@@ -276,12 +275,27 @@ fn handle(gui: *Gui, event: wayland.Event) !void {
         },
         .button => |b| if (b.pressed and b.code == 0x112) try gui.paste(.primary),
         .scroll => |s| try gui.scroll(s.clicks, s.pixels),
+        .open => |path| {
+            defer gui.gpa.free(path);
+            if (gui.ed.path == null) if (std.fs.path.dirname(path)) |dir| std.process.setCurrentPath(gui.ed.io, dir) catch {};
+            _ = try gui.ed.jumpToFile(path);
+            gui.dirty = true;
+        },
         .send => |s| {
             pipe.setNonBlocking(s.fd) catch {};
-            const text = try gui.gpa.dupe(u8, gui.window.selections[@backingInt(s.selection)].copied);
+            const text = try gui.gpa.dupe(u8, gui.window.copied(s.selection));
             try gui.sending.append(gui.gpa, .{ .fd = s.fd, .text = text });
         },
     }
+}
+
+fn close(gui: *Gui) !void {
+    if (!gui.ed.modified()) {
+        gui.ed.quit = true;
+        return;
+    }
+    try gui.ed.say("Unsaved changes (:wq to save them, :q! to discard them)", .{});
+    gui.dirty = true;
 }
 
 fn symbolOf(gui: *const Gui, code: u32) ?Keymap.Pressed {
@@ -300,8 +314,21 @@ fn key(gui: *Gui, code: u32) !void {
         'v' => if (m.shift) return gui.paste(.clipboard),
         else => {},
     };
+    if (platform.is_macos and m.super and !m.control) return gui.commandKey(latin orelse symbol.character() orelse 0);
     if (m.shift and symbol == .insert) return gui.paste(.clipboard);
     if (toKey(symbol, latin, m)) |k| try gui.feed(k);
+}
+
+fn commandKey(gui: *Gui, c: u21) !void {
+    switch (c) {
+        '=', '+' => try gui.zoom(gui.font_size + 1),
+        '-' => try gui.zoom(gui.font_size - 1),
+        '0' => try gui.zoom(config.font_size),
+        'v' => try gui.paste(.clipboard),
+        'w' => try gui.close(),
+        's' => if (gui.ed.picker == null) for ([_]input.Key{ input.esc, ':', 'w', input.enter }) |k| try gui.feed(k),
+        else => {},
+    }
 }
 
 fn toKey(symbol: Keymap.Symbol, latin: ?u21, m: Keymap.Modifiers) ?input.Key {
@@ -360,7 +387,7 @@ fn shareCopied(gui: *Gui) !void {
     try gui.window.copy(.clipboard, text.items);
 }
 
-fn paste(gui: *Gui, which: wayland.Selection) !void {
+fn paste(gui: *Gui, which: platform.Selection) !void {
     if (gui.pasting != null) return;
     if (try gui.window.paste(which)) |fd| gui.pasting = .{ .fd = fd };
 }
@@ -369,15 +396,15 @@ fn continuePaste(gui: *Gui) !void {
     const p = &gui.pasting.?;
     var buf: [16 * 1024]u8 = undefined;
     while (true) {
-        const rc = linux.read(p.fd, &buf, buf.len);
-        switch (linux.errno(rc)) {
+        const rc = system.read(p.fd, &buf, buf.len);
+        switch (posix.errno(rc)) {
             .SUCCESS => {},
             .INTR => continue,
             .AGAIN => return,
             else => break,
         }
         if (rc == 0 or p.text.items.len > max_paste) break;
-        try p.text.appendSlice(gui.gpa, buf[0..rc]);
+        try p.text.appendSlice(gui.gpa, buf[0..@intCast(rc)]);
     }
     defer gui.endPaste();
     try gui.feed(input.paste_start);
@@ -392,7 +419,7 @@ fn continuePaste(gui: *Gui) !void {
 
 fn endPaste(gui: *Gui) void {
     const p = &gui.pasting.?;
-    _ = linux.close(p.fd);
+    _ = system.close(p.fd);
     p.text.deinit(gui.gpa);
     gui.pasting = null;
 }
@@ -400,9 +427,9 @@ fn endPaste(gui: *Gui) void {
 fn continueTransfer(gui: *Gui, i: usize) void {
     const t = &gui.sending.items[i];
     while (t.sent < t.text.len) {
-        const rc = linux.write(t.fd, t.text[t.sent..].ptr, t.text.len - t.sent);
-        switch (linux.errno(rc)) {
-            .SUCCESS => t.sent += rc,
+        const rc = system.write(t.fd, t.text[t.sent..].ptr, t.text.len - t.sent);
+        switch (posix.errno(rc)) {
+            .SUCCESS => t.sent += @intCast(rc),
             .INTR => {},
             .AGAIN => return,
             else => break,
@@ -412,7 +439,7 @@ fn continueTransfer(gui: *Gui, i: usize) void {
 }
 
 fn endTransfer(gui: *Gui, t: Transfer) void {
-    _ = linux.close(t.fd);
+    _ = system.close(t.fd);
     gui.gpa.free(t.text);
 }
 

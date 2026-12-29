@@ -122,7 +122,7 @@ pub const Modifiers = packed struct(u8) {
     super: bool = false,
     mod5: bool = false,
 
-    fn bits(m: Modifiers) u8 {
+    pub fn bits(m: Modifiers) u8 {
         return @bitCast(m);
     }
 };
@@ -138,11 +138,11 @@ const modifier_names: std.StaticStringMap(Modifiers) = .initComptime(.{
     .{ "LevelFive", Modifiers{ .mod3 = true } },
 });
 
-const Type = struct {
+pub const Type = struct {
     mask: u8 = 0,
     maps: []const Map = &.{},
 
-    const Map = struct { modifiers: u8, level: usize };
+    pub const Map = struct { modifiers: u8, level: usize };
 
     fn level(t: Type, modifiers: u8) usize {
         for (t.maps) |m| if (m.modifiers == modifiers & t.mask) return m.level;
@@ -150,8 +150,8 @@ const Type = struct {
     }
 };
 
-const Group = struct { type: Type, symbols: []const Symbol };
-const Key = struct { groups: []const Group };
+pub const Group = struct { type: Type, symbols: []const Symbol };
+pub const Key = struct { groups: []const Group };
 
 pub fn deinit(k: *Keymap) void {
     k.arena.deinit();

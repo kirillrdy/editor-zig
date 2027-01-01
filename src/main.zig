@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !u8 {
         file = args.next();
     };
     if (args.skip()) {
-        std.debug.print("usage: editor [--gui] [file]\n", .{});
+        std.debug.print("usage: editor [--gui] [file or directory]\n", .{});
         return 2;
     }
 
@@ -48,7 +48,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     var ed: Editor = .init(gpa, io);
     defer ed.deinit();
-    if (file) |path| try ed.open(path);
+    ed.home = init.environ_map.get("HOME") orelse "";
+    if (file) |path| if (!try ed.openDirectory(path)) try ed.open(path);
 
     if (use_gui) {
         if (!has_gui) return error.GuiNotSupported;

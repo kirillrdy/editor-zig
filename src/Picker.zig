@@ -38,6 +38,7 @@ preview_top: usize = 0,
 
 pub const Source = union(enum) {
     files: []u8,
+    directory: []u8,
     symbols: struct {
         text: []const u8,
         offsets: []usize,
@@ -52,7 +53,7 @@ pub const Source = union(enum) {
 
     fn deinit(source: Source, gpa: Allocator) void {
         switch (source) {
-            .files => |root| gpa.free(root),
+            .files, .directory => |root| gpa.free(root),
             .symbols => |s| gpa.free(s.offsets),
             .problems => |s| gpa.free(s.list),
             .locations => |l| l.arena.deinit(),
@@ -122,6 +123,49 @@ pub fn initFiles(gpa: Allocator, io: Io) !Picker {
     }, root);
     errdefer gpa.free(listing);
     return initListing(gpa, io, .{ .files = root }, listing);
+}
+
+pub fn initDirectory(gpa: Allocator, io: Io, path: []const u8) !Picker {
+    const root = try gpa.dupe(u8, path);
+    errdefer gpa.free(root);
+    const listing = try listDirectory(gpa, io, path);
+    errdefer gpa.free(listing);
+    return initListing(gpa, io, .{ .directory = root }, listing);
+}
+
+/// Names separated by zeros: the parent, then directories (ending in a slash), then files.
+fn listDirectory(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const kind = switch (entry.kind) {
+            .sym_link, .unknown => if (dir.statFile(io, entry.name, .{})) |stat| stat.kind else |_| entry.kind,
+            else => entry.kind,
+        };
+        try names.append(a, try mem.concat(a, u8, &.{ entry.name, if (kind == .directory) "/" else "" }));
+    }
+    mem.sort([]const u8, names.items, {}, directoriesFirst);
+
+    var listing: std.ArrayList(u8) = .empty;
+    errdefer listing.deinit(gpa);
+    if (std.fs.path.dirname(path) != null) try listing.appendSlice(gpa, "../\x00");
+    for (names.items) |name| {
+        try listing.appendSlice(gpa, name);
+        try listing.append(gpa, 0);
+    }
+    return listing.toOwnedSlice(gpa);
+}
+
+fn directoriesFirst(_: void, a: []const u8, b: []const u8) bool {
+    const a_is_dir = mem.endsWith(u8, a, "/");
+    if (a_is_dir != mem.endsWith(u8, b, "/")) return a_is_dir;
+    return mem.lessThan(u8, a, b);
 }
 
 pub fn initSymbols(gpa: Allocator, io: Io, text: []const u8) !Picker {
@@ -294,7 +338,7 @@ fn itemKind(p: *const Picker, index: usize) []const u8 {
     return switch (p.source) {
         .symbols => splitSymbol(p.items.items[index])[1],
         .problems => |s| @tagName(s.list[index].severity),
-        .files, .locations, .grep => "",
+        .files, .directory, .locations, .grep => "",
     };
 }
 
@@ -406,8 +450,8 @@ pub fn preview(p: *Picker) !Preview {
     p.preview_item = item;
     var result: Preview = .{ .text = "", .language = .zig };
     if (item) |i| switch (p.source) {
-        .files => {
-            if (changed) try p.loadFile(p.source.files, p.items.items[i], max_preview);
+        .files, .directory => |root| {
+            if (changed) try p.loadFile(root, p.items.items[i], max_preview);
             result.text = p.preview_text.items;
             result.language = .of(p.items.items[i]);
             if (changed) p.preview_top = 0;
@@ -463,6 +507,15 @@ fn readFile(p: *Picker, dir: []const u8, file: []const u8, limit: usize) !void {
     defer p.gpa.free(path);
     const cwd = Io.Dir.cwd();
     const stat = try cwd.statFile(p.io, path, .{});
+    if (stat.kind == .directory) {
+        const listing = try listDirectory(p.gpa, p.io, path);
+        defer p.gpa.free(listing);
+        p.preview_text.clearRetainingCapacity();
+        try p.preview_text.appendSlice(p.gpa, listing[0..@min(listing.len, limit)]);
+        mem.replaceScalar(u8, p.preview_text.items, '\n', '?');
+        mem.replaceScalar(u8, p.preview_text.items, 0, '\n');
+        return;
+    }
     if (stat.kind != .file) return error.NotARegularFile;
     const f = try cwd.openFile(p.io, path, .{});
     defer f.close(p.io);

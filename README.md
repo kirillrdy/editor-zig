@@ -23,7 +23,7 @@ speed are in `src/gui/config.zig`.
 | Search files | `L` as you type (regex), `Ctrl-G` the word at the cursor |
 | Completion | Opens by itself; `Up`/`Down` choose, `Tab` or `Enter` accepts, `Ctrl-E` closes, `Ctrl-N` opens |
 | Jump | `gd` definition, `gr` references, `gi` implementations, `Ctrl-O` back, `Ctrl-I` forward |
-| Commands | `:w [file]`, `:q`, `:wq`, `:x`, `:N` (go to line), `!` to force |
+| Commands | `:w [file]`, `:q`, `:wq`, `:x`, `:N` (go to line), `:e [file]` (`:e .` lists a directory), `:cd [dir]`, `:pwd`, `!` to force |
 | Window | `Ctrl` with `+ - 0` for text size, `Ctrl-Shift-V` to paste |
 | Window on macOS | also `Cmd` with `+ - 0`, `Cmd-V` to paste, `Cmd-S` to save, `Cmd-W` to close |
 

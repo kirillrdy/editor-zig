@@ -18,6 +18,7 @@ const max_count = 99_999;
 
 gpa: Allocator,
 io: Io,
+home: []const u8 = "",
 
 text: std.ArrayList(u8) = .empty,
 cursor: usize = 0,
@@ -288,6 +289,23 @@ fn pickFile(ed: *Editor) !void {
     ed.mode = .picker;
 }
 
+/// Lists a directory. Returns false if the path is not one.
+pub fn openDirectory(ed: *Editor, path: []const u8) !bool {
+    const stat = Io.Dir.cwd().statFile(ed.io, path, .{}) catch return false;
+    if (stat.kind != .directory) return false;
+    const full = try ed.absolutePath(path) orelse return false;
+    defer ed.gpa.free(full);
+    ed.picker = Picker.initDirectory(ed.gpa, ed.io, full) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            try ed.say("Cannot list \"{s}\": {t}", .{ path, err });
+            return true;
+        },
+    };
+    ed.mode = .picker;
+    return true;
+}
+
 fn pickSymbol(ed: *Editor) !void {
     if (!mem.endsWith(u8, ed.path orelse "", ".zig"))
         return ed.say("Symbols are only available for Zig files", .{});
@@ -308,9 +326,7 @@ fn pickProblem(ed: *Editor) !void {
 
 fn rememberBuffer(ed: *Editor) !?usize {
     const path = ed.path orelse return null;
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = std.process.currentPath(ed.io, &buf) catch return null;
-    const full = try std.fs.path.resolve(ed.gpa, &.{ buf[0..n], path });
+    const full = try ed.absolutePath(path) orelse return null;
     const start = ed.lineStart(ed.cursor);
     var buffer: Picker.Location = .{
         .path = full,
@@ -410,6 +426,14 @@ fn pickerKey(ed: *Editor, k: Key) !void {
     const picker = &ed.picker.?;
     const result = try picker.feed(k);
     if (result == .open) return;
+    if (result == .accept and picker.source == .directory) {
+        const name = picker.items.items[picker.selectedItem().?];
+        const full = try std.fs.path.resolve(ed.gpa, &.{ picker.source.directory, name });
+        defer ed.gpa.free(full);
+        ed.closePicker();
+        if (!try ed.openDirectory(full)) _ = try ed.jumpToFile(full);
+        return;
+    }
     defer ed.closePicker();
     if (result != .accept) return;
     const item = picker.selectedItem().?;
@@ -419,6 +443,7 @@ fn pickerKey(ed: *Editor, k: Key) !void {
             defer ed.gpa.free(full);
             _ = try ed.jumpToFile(full);
         },
+        .directory => unreachable,
         .locations => |l| try ed.goTo(l.list[item]),
         .grep => |g| try ed.goTo(g.list.items[item]),
         .symbols => |s| {
@@ -450,6 +475,20 @@ pub fn jumpToFile(ed: *Editor, full: []const u8) !bool {
     if (!try ed.mayLeave()) return false;
     try ed.pushJump();
     return ed.tryOpen(ed.relativePath(full));
+}
+
+fn absolutePath(ed: *const Editor, path: []const u8) !?[]u8 {
+    if (std.fs.path.isAbsolute(path)) return try std.fs.path.resolve(ed.gpa, &.{path});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.currentPath(ed.io, &buf) catch return null;
+    return try std.fs.path.resolve(ed.gpa, &.{ buf[0..n], path });
+}
+
+/// Replaces a leading `~` with the home directory.
+fn expandHome(ed: *const Editor, path: []const u8) ![]u8 {
+    const in_home = ed.home.len > 0 and (mem.eql(u8, path, "~") or mem.startsWith(u8, path, "~/"));
+    if (!in_home) return ed.gpa.dupe(u8, path);
+    return mem.concat(ed.gpa, u8, &.{ ed.home, path[1..] });
 }
 
 pub fn relativePath(ed: *const Editor, full: []const u8) []const u8 {
@@ -620,6 +659,67 @@ fn save(ed: *Editor, arg: []const u8, force: bool) !bool {
         ed.disk_stamp = ed.statCurrent();
     }
     return true;
+}
+
+fn printDirectory(ed: *Editor) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = std.process.currentPath(ed.io, &buf) catch |err|
+        return ed.say("Cannot find the current directory: {t}", .{err});
+    try ed.say("{s}", .{buf[0..n]});
+}
+
+fn changeDirectory(ed: *Editor, arg: []const u8) !void {
+    const path = try ed.expandHome(if (arg.len > 0) arg else "~");
+    defer ed.gpa.free(path);
+
+    // Relative paths must keep naming the same files from the new directory.
+    try ed.rewritePaths(.absolute);
+    const result = std.process.setCurrentPath(ed.io, path);
+    try ed.rewritePaths(.relative);
+    result catch |err| return ed.say("Cannot change to \"{s}\": {t}", .{ path, err });
+    try ed.printDirectory();
+}
+
+const PathForm = enum { absolute, relative };
+
+fn rewritePaths(ed: *Editor, form: PathForm) !void {
+    if (ed.path) |*path| try ed.rewritePath(path, form);
+    for (ed.jumps.items) |*jump| if (jump.path) |*path| try ed.rewritePath(path, form);
+}
+
+fn rewritePath(ed: *Editor, path: *[]u8, form: PathForm) !void {
+    const new = switch (form) {
+        .absolute => try ed.absolutePath(path.*) orelse return,
+        .relative => try ed.gpa.dupe(u8, ed.relativePath(path.*)),
+    };
+    ed.gpa.free(path.*);
+    path.* = new;
+}
+
+/// Opens a file or lists a directory. Without a name, loads the current file again.
+fn edit(ed: *Editor, arg: []const u8, force: bool) !void {
+    const expanded = try ed.expandHome(if (arg.len > 0) arg else ed.path orelse
+        return ed.say("No file name", .{}));
+    defer ed.gpa.free(expanded);
+    if (try ed.openDirectory(expanded)) return;
+    if (ed.modified() and !force) return ed.say("Unsaved changes (add ! to discard them)", .{});
+
+    if (arg.len == 0 or ed.isCurrentFile(expanded)) {
+        const path = try ed.gpa.dupe(u8, ed.path.?);
+        defer ed.gpa.free(path);
+        const start = ed.lineStart(ed.cursor);
+        const line = mem.countScalar(u8, ed.text.items[0..start], '\n');
+        const offset = ed.cursor - start;
+        const alternate = ed.alternate;
+        if (!try ed.tryOpen(path)) return;
+        ed.alternate = alternate;
+        return ed.placeCursor(ed.jumpOffset(.{ .path = null, .line = line, .offset = offset }));
+    }
+
+    const full = try ed.absolutePath(expanded);
+    defer if (full) |f| ed.gpa.free(f);
+    try ed.pushJump();
+    _ = try ed.tryOpen(if (full) |f| ed.relativePath(f) else expanded);
 }
 
 fn formatText(ed: *Editor, path: []const u8) !?[]u8 {
@@ -1743,7 +1843,7 @@ fn execute(ed: *Editor, line: []const u8) !void {
     const force = mem.endsWith(u8, name, "!");
     if (force) name = name[0 .. name.len - 1];
 
-    const Command = enum { w, write, q, quit, wq, x };
+    const Command = enum { w, write, q, quit, wq, x, e, edit, cd, pwd };
     switch (std.meta.stringToEnum(Command, name) orelse
         return ed.say("Not a command: {s}", .{line})) {
         .w, .write => _ = try ed.save(arg, force),
@@ -1754,6 +1854,9 @@ fn execute(ed: *Editor, line: []const u8) !void {
         },
         .wq => ed.quit = try ed.save(arg, force),
         .x => ed.quit = (arg.len == 0 and !ed.modified()) or try ed.save(arg, force),
+        .e, .edit => try ed.edit(arg, force),
+        .cd => try ed.changeDirectory(arg),
+        .pwd => try ed.printDirectory(),
     }
 }
 
@@ -2201,6 +2304,60 @@ test "buffers" {
 fn previewOf(ed: *Editor, query: []const u8) !Picker.Preview {
     for (query) |k| try ed.feed(k);
     return ed.picker.?.preview();
+}
+
+test "directories" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub/deep");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "1\n2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/b", .data = "b\n" });
+    try tmp.dir.symLink(io, "sub", "link", .{});
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const start = try std.process.currentPathAlloc(io, gpa);
+    defer gpa.free(start);
+    defer std.process.setCurrentPath(io, start) catch @panic("cannot restore the directory");
+
+    var ed: Editor = .init(gpa, io);
+    defer ed.deinit();
+    ed.home = dir;
+    for (":cd\r") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings(dir, ed.message.items);
+
+    for (":e a\rj:e sub/../sub/b\r") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("sub/b", ed.path.?);
+    for (":cd sub\r:pwd\r") |k| try ed.feed(k);
+    try std.testing.expect(mem.endsWith(u8, ed.message.items, "/sub"));
+    try std.testing.expectEqualStrings("b", ed.path.?);
+    try ed.feed(ctrl('o'));
+    try std.testing.expect(mem.endsWith(u8, ed.path.?, "/a"));
+    try std.testing.expectEqual(2, ed.cursor);
+    for (":cd nowhere\r") |k| try ed.feed(k);
+    try std.testing.expect(mem.startsWith(u8, ed.message.items, "Cannot change to \"nowhere\""));
+    for (":cd ~/\r") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("a", ed.path.?);
+
+    for ("x:e\r") |k| try ed.feed(k);
+    try std.testing.expect(ed.modified());
+    for (":e sub/b\r") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("a", ed.path.?);
+    for (":e!\r") |k| try ed.feed(k);
+    try std.testing.expectEqualStrings("1\n2", ed.text.items);
+    try std.testing.expectEqual(2, ed.cursor);
+
+    for (":e .\r") |k| try ed.feed(k);
+    const names = [_][]const u8{ "../", "link/", "sub/", "a" };
+    try std.testing.expectEqual(names.len, ed.picker.?.items.items.len);
+    for (names, ed.picker.?.items.items) |expected, name| try std.testing.expectEqualStrings(expected, name);
+    try std.testing.expectEqualStrings("../\ndeep/\nb\n", (try previewOf(&ed, "sub")).text);
+    try ed.feed(input.enter);
+    try std.testing.expectEqual(3, ed.picker.?.items.items.len);
+    for ("b\r") |k| try ed.feed(k);
+    try std.testing.expectEqual(.normal, ed.mode);
+    try std.testing.expectEqualStrings("sub/b", ed.path.?);
 }
 
 test "word at cursor" {

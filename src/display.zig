@@ -287,6 +287,7 @@ fn renderPicker(p: *Picker, out: *Io.Writer, gpa: Allocator, rows: usize, cols: 
 
     try drawBox(out, prompt, switch (p.source) {
         .files => "Git Files",
+        .directory => |path| path,
         .symbols => "LSP Document Symbols",
         .problems => "Document Diagnostics",
         .locations => |l| l.title,
@@ -420,7 +421,7 @@ fn drawItem(out: *Io.Writer, p: *Picker, index: usize, is_selected: bool, width:
     var buf: [256]usize = undefined;
     const positions = try p.positions(item, &buf);
     switch (p.source) {
-        .files, .locations, .grep => return drawMatch(out, item, positions, width),
+        .files, .directory, .locations, .grep => return drawMatch(out, item, positions, width),
         .problems => |s| {
             const problem = s.list[index];
             var place: [64]u8 = undefined;

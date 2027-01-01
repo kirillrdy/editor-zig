@@ -30,20 +30,35 @@ pub fn main(init: std.process.Init) !u8 {
 
     var args = init.minimal.args.iterate();
     _ = args.skip();
-    var use_gui = false;
+    var use_gui = has_gui;
     var file = args.next();
-    if (file) |arg| if (std.mem.eql(u8, arg, "--gui")) {
-        use_gui = true;
+    if (file) |arg| if (std.mem.eql(u8, arg, "--no-gui")) {
+        use_gui = false;
         file = args.next();
     };
     if (args.skip()) {
-        std.debug.print("usage: editor [--gui] [file or directory]\n", .{});
+        std.debug.print("usage: editor [--no-gui] [file or directory]\n", .{});
         return 2;
     }
 
-    if (builtin.os.tag == .macos and !use_gui and std.c.getppid() == 1 and std.c.isatty(stdin) == 0) {
-        use_gui = true;
-        if (init.environ_map.get("HOME")) |home| std.process.setCurrentPath(io, home) catch {};
+    const is_tty = (Io.File.stdin().isTty(io) catch false) or (Io.File.stdout().isTty(io) catch false);
+    if (use_gui and is_tty) {
+        const exe = try std.process.executablePathAlloc(io, gpa);
+        defer gpa.free(exe);
+        _ = try std.process.spawn(io, .{
+            .argv = if (file) |path| &.{ exe, path } else &.{exe},
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .pgid = 0,
+        });
+        return 0;
+    }
+
+    if (builtin.os.tag == .macos and use_gui and file == null and std.c.getppid() == 1) {
+        var cwd: [2]u8 = undefined;
+        if (std.mem.eql(u8, cwd[0 .. std.process.currentPath(io, &cwd) catch 0], "/"))
+            if (init.environ_map.get("HOME")) |home| std.process.setCurrentPath(io, home) catch {};
     }
 
     var ed: Editor = .init(gpa, io);

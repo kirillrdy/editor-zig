@@ -6,9 +6,10 @@ A very basic vim-like text editor in Zig. Standard library only, no libc on Linu
     zig build run -- file.txt
     zig build test
 
-`editor --gui file.txt` opens a window with an animated cursor, on Linux with Wayland
-and on macOS. Build with `-Doptimize=fast` to make it quicker. Font, colors and cursor
-speed are in `src/gui/config.zig`.
+`editor file.txt` opens a window with an animated cursor, on Linux with Wayland
+and on macOS, detaching from the terminal. Pass `--no-gui` to run in the
+terminal. Build with `-Doptimize=fast` to make it quicker. Font, colors and
+cursor speed are in `src/gui/config.zig`.
 
 ## Keys
 
